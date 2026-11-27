@@ -846,6 +846,14 @@ def decode(d, opt=None, **kwargs):
 ##====================================================================================
 
 
+def _specials_out(x):
+    if isinstance(x, list):
+        return [_specials_out(v) for v in x]
+    if isinstance(x, float) and not np.isfinite(x):
+        return "_NaN_" if np.isnan(x) else ("_Inf_" if x > 0 else "-_Inf_")
+    return x
+
+
 def jsonfilter(obj):
     """
     JSON serialization fallback handler for non-serializable Python types.
@@ -865,9 +873,16 @@ def jsonfilter(obj):
         return str(obj)
     elif type(obj).__module__ == np.__name__:
         if isinstance(obj, np.ndarray):
+            if obj.dtype.kind in "fc" and not np.all(np.isfinite(obj)):
+                # JSON has no NaN or Inf: JData's "_NaN_", "_Inf_" and "-_Inf_" strings (as
+                # jsonlab and jdi write them inside _ArrayData_)
+                return _specials_out(obj.tolist())
             return obj.tolist()
         else:
-            return obj.item()
+            v = obj.item()
+            if isinstance(v, float) and not np.isfinite(v):
+                return "_NaN_" if np.isnan(v) else ("_Inf_" if v > 0 else "-_Inf_")
+            return v
     elif isinstance(obj, (bytes, bytearray)):
         return obj.decode("utf-8")
     elif isinstance(obj, float):

@@ -76,6 +76,15 @@ class TestAnnotations(unittest.TestCase):
         v = decode(d)
         self.assertTrue(np.isnan(v[0]) and v[1] == np.inf and v[2] == -np.inf and v[3] == 1)
 
+    def test_json_has_no_bare_nan(self):
+        with tempfile.TemporaryDirectory() as t:
+            p = os.path.join(t, "n.json")
+            jd.save({"v": np.array([np.nan, np.inf, -np.inf, 1.0])}, p, compression="")
+            text = open(p).read()
+            json.loads(text, parse_constant=lambda c: self.fail("bare %s in the JSON" % c))
+            v = jd.load(p)["v"]
+            self.assertTrue(np.isnan(v[0]) and v[1] == np.inf and v[2] == -np.inf)
+
     def test_flags_in_one_element_lists(self):
         d = {"_ArrayType_": "double", "_ArraySize_": [1], "_ArrayIsComplex_": [True], "_ArrayData_": [[1], [2]]}
         self.assertTrue(np.array_equal(decode(d), np.array([1 + 2j])))
