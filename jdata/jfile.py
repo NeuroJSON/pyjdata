@@ -49,6 +49,118 @@ from .jnifti import loadnifti, loadjnifti, savenifti
 from .csvtsv import load_csv_tsv, save_csv_tsv
 from .jgifti import loadgifti, savegifti
 import urllib.request
+
+
+##====================================================================================
+## files of several roots: JSON-Mmap tables and JData replacement records
+##====================================================================================
+
+
+def _json_roots(text, **jsonkwargs):
+    """Every root of a JSON text (concatenated or newline-delimited JSON)"""
+    keep = ("object_hook", "parse_float", "parse_int", "parse_constant", "strict", "object_pairs_hook")
+    dec = json.JSONDecoder(**{k: v for k, v in jsonkwargs.items() if k in keep})
+    roots, i, n = [], 0, len(text)
+    if text.startswith("\ufeff"):
+        i = 1
+    while True:
+        while i < n and text[i] in " \t\r\n":
+            i += 1
+        if i >= n:
+            break
+        value, i = dec.raw_decode(text, i)
+        roots.append(value)
+    if not roots:
+        raise ValueError("no JSON value in the input")
+    return roots
+
+
+def _bjdata_roots(buf, **bjdkwargs):
+    """Every root of BJData bytes (bjdata with allroots). Older bjdata releases return the first
+    root; when that is a JSON-Mmap table, their pure-Python decoder, which returns the container
+    roots as a list, gives the rest"""
+    import bjdata
+
+    try:
+        return bjdata.loadb(buf, allroots=True, **bjdkwargs)
+    except TypeError:
+        pass
+    first = bjdata.loadb(buf, **bjdkwargs)
+    if _is_mmap_table(first):
+        try:
+            from bjdata.decoder import loadb as pyloadb
+
+            roots = pyloadb(buf, **bjdkwargs)
+            if isinstance(roots, list) and roots and _is_mmap_table(roots[0]):
+                return roots
+        except Exception:
+            pass
+    return [first]
+
+
+def _is_mmap_table(v):
+    """A JSON-Mmap table: a list of [name, value] records, the first ["MmapVersion", ...]"""
+    return (
+        isinstance(v, list)
+        and len(v) > 0
+        and isinstance(v[0], list)
+        and len(v[0]) == 2
+        and v[0][0] == "MmapVersion"
+    )
+
+
+def _is_record(v):
+    """A JData replacement record: {"_DataInfo_": {"_DataReplaces_": path}, "_DataRecord_": value}"""
+    if not isinstance(v, dict) or set(v.keys()) != {"_DataInfo_", "_DataRecord_"}:
+        return False
+    info = v["_DataInfo_"]
+    return isinstance(info, dict) and isinstance(info.get("_DataReplaces_"), str)
+
+
+def _member_path(base, key):
+    """A member's JSON-Mmap path: base.key, or base['key'] when the name is empty or holds . [ ] ' or \\"""
+    if key and not re.search(r"[.\[\]'\\]", key):
+        return base + "." + key
+    return base + "['" + re.sub(r"(['\\])", r"\\\1", key) + "']"
+
+
+def _resolve_roots(roots):
+    """The data of a file of several roots: a leading JSON-Mmap table dropped, the values that
+    in-place updates moved (JData _DataReplace_ stubs, {"_DataReplace_": "$k"}) put back from
+    their replacement records (each checked to name the stub's path back), and the records
+    dropped. One root left: that root, else the list of them"""
+    if len(roots) == 1:
+        return roots[0]
+    doc = 1 if _is_mmap_table(roots[0]) else 0
+    if doc >= len(roots):
+        return roots[0]
+
+    def resolve(v, path):
+        if isinstance(v, dict) and len(v) == 1 and "_DataReplace_" in v:
+            ref = v["_DataReplace_"]
+            if not (isinstance(ref, str) and re.match(r"^\$[0-9]+$", ref)):
+                raise ValueError('_DataReplace_ at %s must hold "$k"' % path)
+            k = doc + int(ref[1:])
+            if k >= len(roots) or not _is_record(roots[k]):
+                raise ValueError("the _DataReplace_ at %s names no record" % path)
+            if roots[k]["_DataInfo_"]["_DataReplaces_"] != path:
+                raise ValueError("the _DataReplace_ at %s names a record that replaces %s"
+                                 % (path, roots[k]["_DataInfo_"]["_DataReplaces_"]))
+            value = roots[k]["_DataRecord_"]
+            if isinstance(value, dict) and len(value) == 1 and "_DataReplace_" in value:
+                raise ValueError("the record replacing %s is itself a stub" % path)
+            return value
+        if isinstance(v, dict):
+            for key in list(v.keys()):
+                v[key] = resolve(v[key], _member_path(path, str(key)))
+        elif isinstance(v, list):
+            for i in range(len(v)):
+                v[i] = resolve(v[i], "%s[%d]" % (path, i))
+        return v
+
+    data = resolve(roots[doc], "$")
+    rest = [r for i, r in enumerate(roots) if i != doc and not (i == 0 and doc == 1) and not _is_record(r)]
+    return data if not rest else [data] + rest
 from hashlib import sha256
 from sys import platform
 from collections import OrderedDict
@@ -60,7 +172,8 @@ import warnings
 ##====================================================================================
 
 jext = {
-    "t": [".json", ".jdt", ".jdat", ".jnii", ".jgii", ".jmsh", ".jnirs", ".jbids"],
+    # .jmat/.pmat: JData files with a JSON-Mmap table (jdi); .jmmap/.bmmap: the JSON-Mmap spec's
+    "t": [".json", ".jdt", ".jdat", ".jnii", ".jgii", ".jmsh", ".jnirs", ".jbids", ".jmat", ".jmmap"],
     "b": [
         ".ubj",
         ".bjd",
@@ -70,6 +183,7 @@ jext = {
         ".bgii",
         ".bmsh",
         ".pmat",
+        ".bmmap",
         ".bnirs",
     ],
     "h5": [".h5", ".hdf5", ".snirf", ".nwb"],
@@ -251,7 +365,7 @@ def loadt(fname, opt=None, **kwargs):
     }
 
     with open(fname, "r") as fid:
-        data = json.load(fid, **jsonkwargs)
+        data = _resolve_roots(_json_roots(fid.read(), **jsonkwargs))
 
     if kwargs["decode"]:
         data = decode(data, **kwargs)
@@ -346,7 +460,9 @@ def loadts(buf, opt=None, **kwargs):
         if k in kwargs
     }
 
-    data = json.loads(buf, **jsonkwargs)
+    if isinstance(buf, (bytes, bytearray)):
+        buf = buf.decode("utf-8")
+    data = _resolve_roots(_json_roots(buf, **jsonkwargs))
 
     if kwargs["decode"]:
         data = decode(data, **kwargs)
@@ -399,7 +515,7 @@ def loadbs(buf, opt=None, **kwargs):
             'To read/write binary JData files, you must install the bjdata module by "pip install bjdata"'
         )
     else:
-        data = bjdata.loadb(buf, **bjdkwargs)
+        data = _resolve_roots(_bjdata_roots(buf, **bjdkwargs))
         if kwargs["decode"]:
             data = decode(data, **kwargs)
         return data
@@ -540,7 +656,7 @@ def loadb(fname, opt=None, **kwargs):
         }
 
         with open(fname, "rb") as fid:
-            data = bjdata.load(fid, **bjdkwargs)
+            data = _resolve_roots(_bjdata_roots(fid.read(), **bjdkwargs))
         if kwargs["decode"]:
             data = decode(data, **kwargs)
         return data

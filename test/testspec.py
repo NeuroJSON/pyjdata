@@ -144,5 +144,40 @@ class TestEnumerations(unittest.TestCase):
         self.assertEqual(decode({"_EnumKey_": ["a", "b"], "_EnumValue_": codes}), ["a", "b", "b", "a"])
 
 
+class TestRoots(unittest.TestCase):
+    def roundtrip(self, text):
+        with tempfile.TemporaryDirectory() as t:
+            p = os.path.join(t, "r.jmat")
+            open(p, "w").write(text)
+            return jd.load(p)
+
+    def test_mmap_table_and_replacement_records(self):
+        table = '[["MmapVersion","0.5"]]\n'
+        doc = '{"a":{"_DataReplace_":"$1"},"b":"keep","c":[1,{"_DataReplace_":"$2"}]}\n'
+        rec1 = '{"_DataInfo_":{"_DataReplaces_":"$.a"},"_DataRecord_":[4,5,6]}\n'
+        rec2 = '{"_DataInfo_":{"_DataReplaces_":"$.c[1]"},"_DataRecord_":"moved"}\n'
+        v = self.roundtrip(table + doc + rec1 + rec2)
+        self.assertEqual(list(v["a"]), [4, 5, 6])
+        self.assertEqual(v["b"], "keep")
+        self.assertEqual(v["c"][1], "moved")
+
+    def test_mismatched_record_is_an_error(self):
+        text = '[["MmapVersion","0.5"]]{"a":{"_DataReplace_":"$1"}}{"_DataInfo_":{"_DataReplaces_":"$.z"},"_DataRecord_":1}'
+        with self.assertRaises(ValueError):
+            self.roundtrip(text)
+
+    def test_bjdata_table_is_dropped(self):
+        try:
+            import bjdata  # noqa: F401
+        except ImportError:
+            self.skipTest("bjdata not installed")
+        table = b"[[SU\x0bMmapVersionSU\x030.5]]"
+        doc = b"{U\x01aU\x07}"
+        with tempfile.TemporaryDirectory() as t:
+            p = os.path.join(t, "r.pmat")
+            open(p, "wb").write(table + doc)
+            self.assertEqual(jd.load(p), {"a": 7})
+
+
 if __name__ == "__main__":
     unittest.main()
