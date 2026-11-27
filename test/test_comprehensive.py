@@ -271,6 +271,64 @@ class TestEncodeNumpyArrays(unittest.TestCase):
         self.assertEqual(result["_ArrayType_"], "uint64")
 
 
+class TestEncodeChunks(unittest.TestCase):
+    """chunks=: 1-D chunks, N-D tiles and "auto" (the tile shapes jdi and jsonlab choose)"""
+
+    def test_auto_chunks_shapes(self):
+        ac = jd.auto_chunks
+        self.assertEqual(ac([1 << 24], 4), [])                # 1-D: one payload
+        self.assertEqual(ac([64, 64, 64], 4), [])             # under 2 MiB
+        self.assertEqual(ac([256, 2048], 4), [256, 256])
+        self.assertEqual(ac([181, 217, 181], 4), [32, 32, 32])
+        self.assertEqual(ac([362, 434, 181], 4), [64, 64, 64])  # over 64 MiB: 1 MiB tiles
+        self.assertEqual(ac([39277, 181], 4), [512, 181])      # a short dimension taken whole
+        self.assertEqual(ac([3, 1000, 1000], 4), [3, 128, 128])
+        self.assertEqual(ac([1, 400000], 8), [1, 32768])
+
+    def test_chunked_roundtrips(self):
+        rng = np.random.default_rng(1)
+        arrs = {
+            "f32": np.round(rng.standard_normal((100, 90, 80)) * 50).astype(np.float32),
+            "c128": rng.standard_normal((70, 60, 40)) + 1j * rng.standard_normal((70, 60, 40)),
+            "i16": rng.integers(-500, 500, (300, 70)).astype(np.int16),
+        }
+        for chunks in ("auto", [16, 16], [1000]):
+            for shuffle in (False, True):
+                for b64 in (False, True):
+                    enc = jd.encode(arrs, compression="zlib", shuffle=shuffle, chunks=chunks, base64=b64)
+                    if chunks == "auto":
+                        self.assertEqual(enc["f32"]["_ArrayChunks_"], [32, 32, 32])
+                        self.assertNotIn("_ArrayChunks_", enc["i16"])
+                    else:
+                        # stored padded to the array's dimensions (missing entries: the full extent)
+                        self.assertEqual(enc["f32"]["_ArrayChunks_"], chunks + [100, 90, 80][len(chunks):] if len(chunks) > 1 else chunks)
+                    if b64:  # through JSON text, as jd.save/jd.load do
+                        back = jd.decode(json.loads(json.dumps(enc, default=jd.jsonfilter)), base64=True)
+                    else:
+                        back = jd.decode(enc)
+                    for k, v in arrs.items():
+                        self.assertTrue(np.array_equal(back[k], v), (chunks, shuffle, b64, k))
+
+    def test_tile_order_is_row_major(self):
+        a = np.arange(6 * 4, dtype=np.uint8).reshape(6, 4)
+        enc = jd.encode(a, compression="zlib", compressarraysize=0, chunks=[4, 3])
+        import zlib
+        tiles = [np.frombuffer(zlib.decompress(t), np.uint8) for t in enc["_ArrayZipData_"]]
+        self.assertEqual(enc["_ArrayChunks_"], [4, 3])
+        self.assertEqual([t.tolist() for t in tiles],
+                         [a[:4, :3].ravel().tolist(), a[:4, 3:].ravel().tolist(),
+                          a[4:, :3].ravel().tolist(), a[4:, 3:].ravel().tolist()])
+
+    def test_bad_chunks(self):
+        a = np.zeros((10, 10))
+        with self.assertRaises(ValueError):
+            jd.encode(a, compression="zlib", compressarraysize=0, chunks="tiles")
+        with self.assertRaises(ValueError):
+            jd.encode(a, compression="zlib", compressarraysize=0, chunks=[2, 2, 2])
+        with self.assertRaises(ValueError):
+            jd.encode(a, compression="zlib", compressarraysize=0, chunks=[0, 2])
+
+
 class TestDecodeSpecialValues(unittest.TestCase):
     """Test decoding of JData special value annotations."""
 

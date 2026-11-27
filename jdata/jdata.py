@@ -12,6 +12,7 @@ __all__ = [
     "jdatadecode",
     "jdtype",
     "jsonfilter",
+    "auto_chunks",
     "zlibencode",
     "zlibdecode",
     "gzipencode",
@@ -30,6 +31,7 @@ __all__ = [
 
 import numpy as np
 import copy
+import math
 import zlib
 import base64
 import os
@@ -255,6 +257,92 @@ def _compress_data(rawbytes, opt, typesize=None, return_offsets=False):
     return (rawbytes, None) if return_offsets else rawbytes
 
 
+def auto_chunks(dims, elem_bytes):
+    """The N-D tile shape chunks="auto" gives an array of these dimensions (_ArraySize_ order)
+    and element size in bytes (both parts of a complex number): [] (one payload) for arrays of
+    fewer than 2 dimensions or under 2 MiB; else tiles of about 256 KiB (arrays up to 64 MiB)
+    or 1 MiB (larger ones). Dimensions shorter than an even share are taken whole and the rest
+    shared out among the others, each edge a power of two (nearest by its logarithm). The same
+    shapes as jdi's auto_chunks and jsonlab's jdataencode(..., 'ArrayChunks', 'auto')."""
+    dims = [int(x) for x in dims]
+    nd = len(dims)
+    es = float(max(1, int(elem_bytes)))
+    nbytes = es
+    for x in dims:
+        nbytes *= float(x)
+    if nd < 2 or nbytes < 2.0 * 1048576:
+        return []
+    left = (262144.0 if nbytes <= 64.0 * 1048576 else 1048576.0) / es
+    cs = [0] * nd
+    nopen = nd
+    edge = 1.0
+    again = True
+    while again and nopen > 0:
+        again = False
+        edge = max(left, 1.0) ** (1.0 / nopen)
+        for k in range(nd):
+            if cs[k] == 0 and dims[k] <= edge:
+                cs[k] = max(1, dims[k])
+                left /= cs[k]
+                nopen -= 1
+                again = True
+    e = 1 << int(min(62.0, max(0.0, math.floor(math.log2(edge) + 0.5))))
+    return [c if c else min(e, dims[k]) for k, c in enumerate(cs)]
+
+
+def _chunk_shape(spec, d):
+    """The chunk shape of a dense array d for the chunks option: None (one payload), [L] (1-D
+    chunks of the flat buffer), or an N-D tile shape padded and clamped to d.shape"""
+    if spec is None or spec is False:
+        return None
+    shape = [int(x) for x in np.shape(d)]
+    if isinstance(spec, str):
+        if spec.lower() != "auto":
+            raise ValueError('chunks must be "auto", a number or a shape')
+        return auto_chunks(shape, d.dtype.itemsize) or None
+    if isinstance(spec, (int, np.integer)):
+        spec = [spec]
+    cs = [int(c) for c in spec]
+    if not cs:
+        return None
+    if any(c <= 0 for c in cs):
+        raise ValueError("chunks hold a zero")
+    if len(cs) == 1:
+        return cs
+    if len(cs) > len(shape):
+        raise ValueError("chunks have more dimensions than the array")
+    cs = cs + shape[len(cs):]
+    return [max(1, min(c, f)) for c, f in zip(cs, shape)]
+
+
+def _encode_chunks(data, shape, cs, width, opt, typesize):
+    """The chunks of a dense array's pre-processed buffer data (planes x numel: [real; imag]
+    for complex), each shuffled and compressed on its own: 1-D chunks of the flat buffer ([L]),
+    or N-D tiles of shape (row-major grid; each tile row-major, its planes one after another)"""
+    planes = data.shape[0] if data.ndim > 1 else 1
+    out = []
+    if len(cs) == 1:
+        flat = np.ascontiguousarray(data).ravel()
+        tiles = (flat[p:p + cs[0]] for p in range(0, flat.size, cs[0]))
+    else:
+        full = np.ascontiguousarray(data).reshape([planes] + list(shape))
+        count = [-(-f // c) for f, c in zip(shape, cs)]
+        tiles = (
+            full[(slice(None),) + tuple(slice(i * c, min((i + 1) * c, f)) for i, c, f in zip(idx, cs, shape))]
+            for idx in np.ndindex(*count)
+        )
+    b64 = (("base64" in opt) and opt["base64"]) or opt["compression"] == "base64"
+    # each tile on one thread: zlibmt's bytes do not depend on its thread count
+    one = dict(opt, nthread=1) if opt.get("nthread") is not None else opt
+
+    def pack(t):
+        raw = np.ascontiguousarray(t).tobytes()
+        if width > 1:
+            raw = _shuffle(raw, width)
+        z = _compress_data(raw, one, typesize=typesize)
+        return base64.b64encode(z) if b64 else z
+
+    return _tile_map(pack, list(tiles), opt.get("nthread"))
 
 
 def _tile_map(fn, items, nthread):
@@ -299,6 +387,13 @@ def encode(d, opt=None, **kwargs):
             compressarraysize (int): Minimum array size (in elements) to trigger
                 compression. Default 200.
             base64 (bool): If True, base64-encode compressed data for text JSON.
+            shuffle (bool|int): byte-shuffle payloads before compressing
+                (_ArrayShuffle_): True or -1 by the element size, N > 1 by N bytes.
+            chunks (int|list|str): compress dense arrays in chunks (_ArrayChunks_):
+                a number (1-D chunks of this many elements of the flat buffer), a
+                shape (N-D tiles in _ArraySize_ order; missing trailing entries the
+                full extent), or "auto" (auto_chunks(): N-D tiles of about
+                256 KiB-1 MiB for arrays of 2 MiB or more, one payload for the rest).
             inplace (bool): If True, make deep copies to avoid mutating input.
 
     Returns:
@@ -459,8 +554,29 @@ def encode(d, opt=None, **kwargs):
                 # ask for the block index too: DEFLATE records nothing about
                 # where its blocks start, so without this a reader cannot
                 # inflate them concurrently
+                # shuffle (JData _ArrayShuffle_): shuffle=True or -1 by the element size,
+                # a positive number by that many bytes
+                raw = newobj["_ArrayData_"].data
+                width = opt.get("shuffle") or 0
+                if width is True or width == -1:
+                    width = newobj["_ArrayData_"].dtype.itemsize
+                width = int(width)
+                cs = _chunk_shape(opt.get("chunks"), d)
+                if cs:
+                    # chunks (_ArrayChunks_), each shuffled and compressed on its own
+                    if width > 1:
+                        newobj["_ArrayShuffle_"] = width
+                    newobj["_ArrayChunks_"] = cs
+                    newobj["_ArrayZipData_"] = _encode_chunks(
+                        newobj["_ArrayData_"], list(d.shape), cs, width, opt, d.dtype.itemsize
+                    )
+                    newobj.pop("_ArrayData_")
+                    return newobj
+                if width > 1 and newobj["_ArrayData_"].nbytes % width == 0:
+                    raw = _shuffle(bytes(raw), width)
+                    newobj["_ArrayShuffle_"] = width
                 newobj["_ArrayZipData_"], zipoffsets = _compress_data(
-                    newobj["_ArrayData_"].data,
+                    raw,
                     opt,
                     typesize=d.dtype.itemsize,
                     return_offsets=True,

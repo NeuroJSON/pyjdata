@@ -89,6 +89,12 @@ class TestAnnotations(unittest.TestCase):
         d = {"_ArrayType_": "double", "_ArraySize_": [1], "_ArrayIsComplex_": [True], "_ArrayData_": [[1], [2]]}
         self.assertTrue(np.array_equal(decode(d), np.array([1 + 2j])))
 
+    def test_shuffle(self):
+        a = np.arange(1000, dtype=np.int32).reshape(10, 100)
+        e = encode(a, compression="zlib", compressarraysize=0, shuffle=True)
+        self.assertEqual(e["_ArrayShuffle_"], 4)
+        self.assertTrue(np.array_equal(decode(e), a))
+
     def test_big_endian_payload(self):
         x = np.arange(12, dtype=np.int32).reshape(3, 4)
         d = {"_ArrayType_": "int32", "_ArraySize_": [3, 4], "_ArrayZipEndian_": "big", "_ArrayZipType_": "zlib",
