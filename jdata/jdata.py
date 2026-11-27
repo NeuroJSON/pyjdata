@@ -70,6 +70,7 @@ _zipper = (
     "gzip",
     "lzma",
     "lz4",
+    "zstd",
     "blosc2blosclz",
     "blosc2lz4",
     "blosc2lz4hc",
@@ -99,7 +100,10 @@ _allownumpy = (
 DEFAULT_DECODE_THREADS = min(4, os.cpu_count() or 1)
 
 
-def _decompress_data(blob, codec, opt=None, offsets=None):
+_LZ4_FRAME_MAGIC = b"\x04\x22\x4d\x18"
+
+
+def _decompress_data(blob, codec, opt=None, offsets=None, rawsize=None):
     """Decompress a JData ``_ArrayZipData_`` payload.
 
     ``offsets`` is an ``_ArrayZipOffsets_`` block index.  When present and more
@@ -132,15 +136,35 @@ def _decompress_data(blob, codec, opt=None, offsets=None):
         wbits = zlib.MAX_WBITS if codec == "zlib" else (zlib.MAX_WBITS | 32)
         return zlib.decompress(blob, wbits)
     if codec == "lzma":
-        buf = bytearray(blob)
-        if len(buf) > 13:
-            # length field to "unknown", so a truncated trailer does not matter
-            buf[5:13] = b"\xff\xff\xff\xff\xff\xff\xff\xff"
-        return lzma.decompress(buf, lzma.FORMAT_ALONE)
+        # an .lzma (LZMA-alone) stream, with its size or an end marker
+        try:
+            return lzma.decompress(blob, lzma.FORMAT_ALONE)
+        except lzma.LZMAError:
+            # older writers left a size the stream does not end at: read it as "unknown"
+            buf = bytearray(blob)
+            if len(buf) > 13:
+                buf[5:13] = b"\xff\xff\xff\xff\xff\xff\xff\xff"
+            return lzma.decompress(buf, lzma.FORMAT_ALONE)
     if codec == "lz4":
-        import lz4.frame
+        # JData's lz4 is a raw LZ4 block (as zmat, jsonlab and jdi write it); LZ4 frames,
+        # which older releases of this module wrote, are recognized by their magic number
+        if blob[:4] == _LZ4_FRAME_MAGIC:
+            import lz4.frame
 
-        return lz4.frame.decompress(blob)
+            return lz4.frame.decompress(blob)
+        import lz4.block
+
+        if rawsize is None:
+            raise ValueError("an lz4 block needs the size of its data (_ArrayZipSize_)")
+        return lz4.block.decompress(blob, uncompressed_size=int(rawsize))
+    if codec == "zstd":
+        try:
+            import zstandard
+        except ImportError:
+            raise ImportError('you must install "zstandard" to decompress zstd data')
+        if rawsize is not None:
+            return zstandard.ZstdDecompressor().decompress(blob, max_output_size=int(rawsize))
+        return zstandard.ZstdDecompressor().decompress(blob)
     if codec.startswith("blosc2"):
         import blosc2
 
@@ -276,6 +300,8 @@ def encode(d, opt=None, **kwargs):
     kwargs.setdefault("compressarraysize", 300)
     opt.setdefault("inplace", False)
     opt.update(kwargs)
+    if not opt.get("compression"):
+        opt.pop("compression", None)  # None or "": no compression
 
     if "compression" in opt:
         if opt["compression"] == "lzma":
@@ -296,6 +322,14 @@ def encode(d, opt=None, **kwargs):
                 raise Exception(
                     "JData",
                     'you must install "lz4" module to compress with this format',
+                )
+        elif opt["compression"] == "zstd":
+            try:
+                import zstandard
+            except ImportError:
+                raise Exception(
+                    "JData",
+                    'you must install "zstandard" module to compress with this format',
                 )
         elif opt["compression"].startswith("blosc2"):
             try:
