@@ -38,18 +38,24 @@ class Test_neuroj(unittest.TestCase):
     def test_list_db(self):
         dat = neuroj("list", db="mcx", limit=5, skip=5)
         self.assertEqual(list(dat.keys()), ["total_rows", "offset", "dataset"])
-        self.assertEqual(dat["total_rows"], 20)
+        self.assertGreaterEqual(dat["total_rows"], 20)  # the live mcx database grows
         self.assertEqual(dat["offset"], 5)
+        # skip and limit page through the list: five datasets, none of them on the first page
+        first = [d["id"] for d in neuroj("list", db="mcx", limit=5)["dataset"]]
         dslist = [d["id"] for d in dat["dataset"]]
-        self.assertTrue("colin27" in dslist)
+        self.assertEqual(len(dslist), 5)
+        self.assertFalse(set(first) & set(dslist))
 
     def test_list_dblimit(self):
         dat = neuroj("list", db="mcx", limit=5, skip=5)
         self.assertEqual(list(dat.keys()), ["total_rows", "offset", "dataset"])
-        self.assertEqual(dat["total_rows"], 20)
+        self.assertGreaterEqual(dat["total_rows"], 20)  # the live mcx database grows
         self.assertEqual(dat["offset"], 5)
+        # skip and limit page through the list: five datasets, none of them on the first page
+        first = [d["id"] for d in neuroj("list", db="mcx", limit=5)["dataset"]]
         dslist = [d["id"] for d in dat["dataset"]]
-        self.assertTrue("colin27" in dslist)
+        self.assertEqual(len(dslist), 5)
+        self.assertFalse(set(first) & set(dslist))
 
     def test_list_ds(self):
         dat = neuroj("list", db="mcx", ds="colin27")

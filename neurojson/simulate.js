@@ -79,6 +79,10 @@ if (mode === "view") {
           topkeys: Object.keys(stored).slice(0, 6),
         }) + "\n"
       );
+      // the next push one clock tick (1 ms) later, as two real requests are: a fast machine
+      // would otherwise stamp them with the same time
+      const t0 = Date.now();
+      while (Date.now() <= t0) {}
     }
   }
 } else {
