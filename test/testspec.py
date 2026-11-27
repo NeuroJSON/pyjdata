@@ -21,6 +21,22 @@ def zipd(raw):
 
 
 class TestCodecs(unittest.TestCase):
+    def test_lz4_is_a_raw_block(self):
+        try:
+            import lz4.block
+            import lz4.frame
+        except ImportError:
+            self.skipTest("lz4 not installed")
+        a = np.linspace(0, 1, 500)
+        e = encode(a, compression="lz4", compressarraysize=0)
+        z = bytes(e["_ArrayZipData_"])
+        self.assertNotEqual(z[:4], b"\x04\x22\x4d\x18")  # no frame
+        self.assertEqual(lz4.block.decompress(z, uncompressed_size=a.nbytes), a.tobytes())
+        self.assertTrue(np.array_equal(decode(e), a))
+        # LZ4 frames written by older releases still read
+        e["_ArrayZipData_"] = lz4.frame.compress(a.tobytes())
+        self.assertTrue(np.array_equal(decode(e), a))
+
     def test_zstd(self):
         try:
             import zstandard  # noqa: F401
@@ -44,6 +60,73 @@ class TestCodecs(unittest.TestCase):
         a = np.arange(1000.0)
         self.assertNotIn("_ArrayZipData_", encode(a, compression=None))
         self.assertNotIn("_ArrayZipData_", encode(a, compression=""))
+
+
+class TestAnnotations(unittest.TestCase):
+    def test_logical(self):
+        b = np.array([True, False, True] * 200)
+        for kw in ({}, {"compression": "zlib", "compressarraysize": 0}):
+            e = encode(b, **kw)
+            self.assertEqual(e["_ArrayType_"], "logical")
+            self.assertEqual(decode(e).dtype, np.bool_)
+            self.assertTrue(np.array_equal(decode(e), b))
+
+    def test_special_values_in_array_data(self):
+        d = {"_ArrayType_": "double", "_ArraySize_": [4], "_ArrayData_": ["_NaN_", "_Inf_", "-_Inf_", 1.0]}
+        v = decode(d)
+        self.assertTrue(np.isnan(v[0]) and v[1] == np.inf and v[2] == -np.inf and v[3] == 1)
+
+    def test_flags_in_one_element_lists(self):
+        d = {"_ArrayType_": "double", "_ArraySize_": [1], "_ArrayIsComplex_": [True], "_ArrayData_": [[1], [2]]}
+        self.assertTrue(np.array_equal(decode(d), np.array([1 + 2j])))
+
+    def test_big_endian_payload(self):
+        x = np.arange(12, dtype=np.int32).reshape(3, 4)
+        d = {"_ArrayType_": "int32", "_ArraySize_": [3, 4], "_ArrayZipEndian_": "big", "_ArrayZipType_": "zlib",
+             "_ArrayZipSize_": [1, 12], "_ArrayZipData_": zipd(x.astype(">i4").tobytes())}
+        self.assertTrue(np.array_equal(decode(d), x))
+
+    def test_fill_value(self):
+        d = {"_ArrayType_": "double", "_ArraySize_": [3], "_ArrayFillValue_": -1, "_ArrayData_": [1, -1, 2]}
+        v = decode(d)
+        self.assertTrue(np.isnan(v[1]) and v[0] == 1 and v[2] == 2)
+
+
+class TestChunks(unittest.TestCase):
+    x = np.arange(12, dtype=np.int32).reshape(3, 4)
+
+    def base(self, **k):
+        d = {"_ArrayType_": "int32", "_ArraySize_": [3, 4], "_ArrayZipType_": "zlib", "_ArrayZipSize_": [1, 12]}
+        d.update(k)
+        return d
+
+    def test_flat_chunks(self):
+        f = self.x.ravel()
+        d = self.base(_ArrayChunks_=[5], _ArrayZipData_=[zipd(f[:5].tobytes()), zipd(f[5:10].tobytes()), zipd(f[10:].tobytes())])
+        self.assertTrue(np.array_equal(decode(d), self.x))
+
+    def test_dense_nd_tiles(self):
+        tiles = [zipd(np.ascontiguousarray(self.x[i:i + 2, j:j + 3]).tobytes()) for i in (0, 2) for j in (0, 3)]
+        self.assertTrue(np.array_equal(decode(self.base(_ArrayChunks_=[2, 3], _ArrayZipData_=tiles)), self.x))
+
+    def test_special_chunks(self):
+        # a number: that value everywhere; null: _ArrayFillValue_ (else 0)
+        tiles = [zipd(np.ascontiguousarray(self.x[0:2, 0:3]).tobytes()), 7, None,
+                 zipd(np.ascontiguousarray(self.x[2:3, 3:4]).tobytes())]
+        want = self.x.copy()
+        want[0:2, 3:4] = 7
+        want[2:3, 0:3] = 0
+        self.assertTrue(np.array_equal(decode(self.base(_ArrayChunks_=[2, 3], _ArrayZipData_=tiles)), want))
+
+
+class TestEnumerations(unittest.TestCase):
+    def test_codes(self):
+        self.assertEqual(decode({"c": {"_EnumKey_": ["a", "b"], "_EnumValue_": [1, 2, 0, 1]}})["c"], ["a", "b", None, "a"])
+
+    def test_compressed_codes(self):
+        codes = {"_ArrayType_": "uint8", "_ArraySize_": [4], "_ArrayZipType_": "zlib", "_ArrayZipSize_": [1, 4],
+                 "_ArrayZipData_": zipd(bytes([1, 2, 2, 1]))}
+        self.assertEqual(decode({"_EnumKey_": ["a", "b"], "_EnumValue_": codes}), ["a", "b", "b", "a"])
 
 
 if __name__ == "__main__":

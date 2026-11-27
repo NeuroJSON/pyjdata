@@ -234,7 +234,9 @@ class TestEncodeNumpyArrays(unittest.TestCase):
     def test_bool_array(self):
         arr = np.array([True, False, True], dtype=bool)
         result = encode(arr)
-        self.assertEqual(result["_ArrayType_"], "uint8")
+        # JData's logical type (read back as bool, as jsonlab and jdi write and read it)
+        self.assertEqual(result["_ArrayType_"], "logical")
+        self.assertEqual(decode(result).dtype, np.bool_)
 
     def test_2d_array_shape(self):
         arr = np.zeros((3, 4), dtype=np.float64)

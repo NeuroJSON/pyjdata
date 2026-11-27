@@ -49,7 +49,7 @@ jdtype = {
     "float32": "single",
     "float64": "double",
     "float_": "double",
-    "bool": "uint8",
+    "bool": "logical",
     "byte": "int8",
     "short": "int16",
     "ubyte": "uint8",
@@ -223,9 +223,17 @@ def _compress_data(rawbytes, opt, typesize=None, return_offsets=False):
         out = lzma.compress(rawbytes, lzma.FORMAT_ALONE)
         return (out, None) if return_offsets else out
     elif codec == "lz4":
-        import lz4.frame
+        # a raw LZ4 block (no frame, no stored size), as zmat, jsonlab and jdi write it
+        import lz4.block
 
-        out = lz4.frame.compress(rawbytes)
+        out = lz4.block.compress(bytes(rawbytes), store_size=False)
+        return (out, None) if return_offsets else out
+    elif codec == "zstd":
+        try:
+            import zstandard
+        except ImportError:
+            raise ImportError('you must install "zstandard" to compress with zstd')
+        out = zstandard.ZstdCompressor(level=int(opt.get("compresslevel") or 3)).compress(bytes(rawbytes))
         return (out, None) if return_offsets else out
     elif codec.startswith("blosc2"):
         import blosc2
@@ -245,6 +253,20 @@ def _compress_data(rawbytes, opt, typesize=None, return_offsets=False):
     elif codec == "base64":
         return (rawbytes, None) if return_offsets else rawbytes
     return (rawbytes, None) if return_offsets else rawbytes
+
+
+
+
+def _tile_map(fn, items, nthread):
+    """fn over the chunks of an array, on nthread threads when that is more than 1 (the
+    codecs release the GIL), results in order"""
+    nthread = int(nthread or 1)
+    if nthread <= 1 or len(items) < 2:
+        return [fn(x) for x in items]
+    from concurrent.futures import ThreadPoolExecutor
+
+    with ThreadPoolExecutor(max_workers=min(nthread, len(items))) as pool:
+        return list(pool.map(fn, items))
 
 
 def _issparse(d):
@@ -317,7 +339,7 @@ def encode(d, opt=None, **kwargs):
                 )
         elif opt["compression"] == "lz4":
             try:
-                import lz4.frame
+                import lz4.block
             except ImportError:
                 raise Exception(
                     "JData",
@@ -464,6 +486,244 @@ def encode(d, opt=None, **kwargs):
 ##====================================================================================
 
 
+##====================================================================================
+## helpers of the JData array decoder
+##====================================================================================
+
+#: JData type names (and their aliases) as numpy dtypes; logical is stored as uint8
+_JD2NP = {
+    "logical": "uint8",
+    "char": "uint8",
+    "byte": "uint8",
+    "half": "float16",
+    "single": "float32",
+    "double": "float64",
+}
+
+
+def _np_dtype(name):
+    return np.dtype(_JD2NP.get(str(name), str(name)))
+
+
+def _flag(v):
+    """A JData flag (_ArrayIsComplex_, ...): a boolean, or one in a one-element list ([true],
+    as jsonlab's SingletArray writes it)"""
+    if isinstance(v, (list, tuple)) and len(v) == 1:
+        v = v[0]
+    if isinstance(v, np.ndarray):
+        return v.size > 0 and bool(v.ravel()[0])
+    return bool(v)
+
+
+def _dims(v):
+    """_ArraySize_ / _ArrayZipSize_ / _ArrayChunks_ as a list of ints"""
+    if v is None:
+        return None
+    if isinstance(v, (str, bytes, bytearray)):
+        v = np.frombuffer(bytearray(v))
+    return [int(x) for x in np.asarray(v).ravel().tolist()]
+
+
+_SPECIAL = {"_NaN_": float("nan"), "_Inf_": float("inf"), "+_Inf_": float("inf"), "-_Inf_": float("-inf")}
+
+
+def _specials(x):
+    """A list of numbers with JData's "_NaN_", "_Inf_" and "-_Inf_" strings as the numbers (as
+    jsonlab and jdi write non-finite values inside _ArrayData_)"""
+    if isinstance(x, list):
+        return [_specials(v) for v in x]
+    if isinstance(x, str):
+        return _SPECIAL.get(x, x)
+    return x
+
+
+def _payload(z, opt, zipt):
+    """A compressed payload as bytes: base64 text (JSON), bytes, or a uint8 array (BJData)"""
+    if isinstance(z, str):
+        z = z.encode("ascii")
+    if (("base64" in opt) and opt["base64"]) or zipt == "base64":
+        if isinstance(z, (bytes, bytearray)):
+            z = base64.b64decode(z)
+    if isinstance(z, np.ndarray):
+        z = z.tobytes()
+    elif isinstance(z, list):
+        z = bytes(bytearray(int(v) & 0xFF for v in z))
+    return bytes(z)
+
+
+def _unshuffle(raw, width):
+    """Bytes shuffled by _ArrayShuffle_ (width bytes per element) back in element order"""
+    if width <= 1 or len(raw) % width:
+        return raw
+    return np.frombuffer(raw, np.uint8).reshape(width, -1).T.tobytes()
+
+
+def _shuffle(raw, width):
+    if width <= 1 or len(raw) % width:
+        return raw
+    return np.frombuffer(bytes(raw), np.uint8).reshape(-1, width).T.tobytes()
+
+
+def _shuffle_width(d):
+    v = d.get("_ArrayShuffle_")
+    if v is None:
+        return 0
+    v = int(np.asarray(v).ravel()[0])
+    if v < 0:
+        raise ValueError("bit-wise shuffled payloads (_ArrayShuffle_ < 0) are not supported")
+    return v
+
+
+def _inflate(z, d, opt, nbytes):
+    """One compressed payload (or chunk) of d, nbytes long once decompressed, unshuffled"""
+    zipt = d.get("_ArrayZipType_", "base64")
+    if zipt not in _zipper:
+        raise Exception("JData", "compression method {} is not supported".format(zipt))
+    raw = _payload(z, opt, zipt)
+    if zipt != "base64":
+        raw = _decompress_data(raw, zipt, opt, d.get("_ArrayZipOffsets_"), rawsize=nbytes)
+    return _unshuffle(bytes(raw), _shuffle_width(d))
+
+
+def _chunk_into(el, d, opt, dtype, n, planes, fill):
+    """One chunk element as n elements per plane (planes after one another): a compressed
+    payload, or a special chunk (JData chunk extension): a number (that value everywhere,
+    imaginary parts 0), null (_ArrayFillValue_, else 0), or the tile's elements uncompressed
+    (a typed array other than uint8, or a list of numbers in JSON)"""
+    es = dtype.itemsize
+    if el is None or isinstance(el, (bool, int, float, np.number)):
+        v = 0 if el is None and fill is None else (fill if el is None else el)
+        out = np.zeros(n * planes, dtype)
+        out[:n] = v
+        return out
+    if isinstance(el, np.ndarray) and el.dtype != np.uint8:
+        return el.astype(dtype).ravel()
+    if isinstance(el, list) and el and not isinstance(el[0], (str, bytes)) and len(el) == n * planes:
+        return np.asarray(_specials(el), dtype=dtype)
+    return np.frombuffer(_inflate(el, d, opt, n * planes * es), dtype=dtype)
+
+
+def _tiles_into(out_planes, chunks, cs, full, d, opt, dtype, planes, fill):
+    """Assemble N-D tiles (cs: the tile shape, full: the array's shape, in storage order) into
+    out_planes (planes x full, row-major); tiles in row-major order of the tile grid"""
+    count = [-(-f // c) if f else 0 for f, c in zip(full, cs)]
+    ntiles = int(np.prod(count)) if count else 1
+    if len(chunks) != ntiles:
+        raise ValueError("the number of chunks does not match _ArrayChunks_")
+    def unpack(t):
+        idx = np.unravel_index(t, count) if count else ()
+        sl = tuple(slice(i * c, min((i + 1) * c, f)) for i, c, f in zip(idx, cs, full))
+        ext = [s_.stop - s_.start for s_ in sl]
+        n = int(np.prod(ext)) if ext else 1
+        tile = _chunk_into(chunks[t], d, opt, dtype, n, planes, fill).reshape([planes] + ext)
+        for p in range(planes):
+            out_planes[p][sl] = tile[p]     # tiles do not overlap: safe from several threads
+
+    nthread = opt.get("nthread")
+    _tile_map(unpack, list(range(ntiles)), DEFAULT_DECODE_THREADS if nthread is None else nthread)
+
+
+def _preprocessed(d, opt, dtype, zipsize, size, dense, planes):
+    """The pre-processed array of d (its _ArrayZipSize_ shape, as a flat array of dtype): one
+    compressed payload, or chunks (_ArrayChunks_): flat segments ([L]), N-D tiles of a dense
+    array's own dimensions (_ArraySize_ order), or N-D tiles of _ArrayZipSize_"""
+    z = d["_ArrayZipData_"]
+    total = int(np.prod(zipsize))
+    es = dtype.itemsize
+    fill = d.get("_ArrayFillValue_")
+    if "_ArrayChunks_" in d and isinstance(z, list):
+        cs = _dims(d["_ArrayChunks_"])
+        out = np.zeros(total, dtype)
+        if len(cs) == 1:
+            pos = 0
+            for el in z:
+                n = min(cs[0], total - pos)
+                out[pos:pos + n] = _chunk_into(el, d, opt, dtype, n, 1, fill)[:n]
+                pos += n
+            if pos != total:
+                raise ValueError("the chunks do not add up to _ArrayZipSize_")
+        elif dense:
+            colmajor = str(d.get("_ArrayOrder_", "r")).lower()[:1] in ("c", "f")
+            full = list(size)
+            cs = cs + full[len(cs):]
+            cs = [max(1, min(c, f)) for c, f in zip(cs, full)]
+            if colmajor:
+                full, cs = full[::-1], cs[::-1]
+            numel = int(np.prod(full)) if full else 1
+            planes_view = [out[p * numel:(p + 1) * numel].reshape(full) for p in range(planes)]
+            _tiles_into(planes_view, z, cs, full, d, opt, dtype, planes, fill)
+        else:
+            cs = [max(1, min(c, f)) for c, f in zip(cs, zipsize)]
+            _tiles_into([out.reshape(zipsize)], z, cs, list(zipsize), d, opt, dtype, 1, fill)
+        pre = out
+    else:
+        pre = np.frombuffer(_inflate(z, d, opt, total * es), dtype=dtype)
+    if str(d.get("_ArrayZipEndian_", "little")).lower() == "big" and es > 1:
+        pre = pre.byteswap()
+    return pre
+
+
+def _decode_dense(d, opt):
+    """A dense annotated array (_ArrayData_ or _ArrayZipData_) as a numpy array (or a scalar
+    when _ArraySize_ is the number 1)"""
+    jdt = str(d["_ArrayType_"])
+    dtype = _np_dtype(jdt)
+    asize = d.get("_ArraySize_")
+    scalar = not isinstance(asize, (list, tuple, np.ndarray, str, bytes)) and asize == 1
+    size = _dims(asize) if asize is not None else None
+    cpx = "_ArrayIsComplex_" in d and _flag(d["_ArrayIsComplex_"])
+    if "_ArrayZipData_" in d:
+        numel = int(np.prod(size)) if size else 1
+        zipsize = _dims(d.get("_ArrayZipSize_")) or ([2, numel] if cpx else [1, numel])
+        pre = _preprocessed(d, opt, dtype, zipsize, size or [numel], True, 2 if cpx else 1).reshape(zipsize)
+    elif "_ArrayData_" in d:
+        data = d["_ArrayData_"]
+        if isinstance(data, str):
+            pre = np.frombuffer(data, dtype=dtype)
+        else:
+            pre = np.asarray(_specials(data) if isinstance(data, list) else data, dtype=dtype)
+        if "_ArrayZipSize_" in d:
+            zs = _dims(d["_ArrayZipSize_"])
+            if int(np.prod(zs)) == pre.size:
+                pre = pre.reshape(zs)
+    else:
+        raise Exception("JData", "one and only one of _ArrayData_ or _ArrayZipData_ is required")
+    newobj = pre
+    if cpx:
+        pre = pre.reshape(2, -1)
+        newobj = pre[0] + 1j * pre[1]
+    if size is None:
+        size = list(newobj.shape)
+    order = str(d.get("_ArrayOrder_", "r")).lower()
+    newobj = newobj.reshape(size, order="F" if order in ("c", "col", "column", "f") else "C")
+    fill = d.get("_ArrayFillValue_")
+    if fill is not None and newobj.dtype.kind == "f":
+        # entries equal to the fill value are missing (as NaN, as jsonlab reads them)
+        newobj = np.where(newobj == np.asarray(fill, dtype=newobj.dtype), np.nan, newobj)
+    if jdt == "logical":
+        newobj = newobj.astype(np.bool_)
+    if scalar:
+        return newobj.item()
+    return newobj
+
+
+def _decode_enum(d, opt):
+    """A JData enumeration (_EnumKey_ / _EnumValue_) as the list of values it encodes: the key
+    of each 1-based code, None for 0 (a missing value), nested as the codes are when N-D"""
+    keys = decode(d["_EnumKey_"], **opt)
+    if isinstance(keys, np.ndarray):
+        keys = keys.tolist()
+    elif not isinstance(keys, list):
+        keys = [keys]
+    codes = decode(d["_EnumValue_"], **opt)
+    codes = np.asarray(codes)
+    table = [None] + list(keys)
+    flat = [table[int(c)] for c in codes.ravel().tolist()]
+    if codes.ndim <= 1:
+        return flat
+    return np.array(flat, dtype=object).reshape(codes.shape).tolist()
+
+
 def decode(d, opt=None, **kwargs):
     """
     Decode JData-annotated dict constructs back into native Python data.
@@ -514,7 +774,7 @@ def decode(d, opt=None, **kwargs):
     elif isinstance(d, dict):
         if "_ArrayType_" in d:
             # Early intercept for sparse arrays
-            if "_ArrayIsSparse_" in d and d["_ArrayIsSparse_"]:
+            if "_ArrayIsSparse_" in d and _flag(d["_ArrayIsSparse_"]):
                 try:
                     import scipy.sparse
                 except ImportError:
@@ -524,28 +784,16 @@ def decode(d, opt=None, **kwargs):
                     if isinstance(d["_ArraySize_"], list)
                     else (d["_ArraySize_"],)
                 )
-                is_complex = "_ArrayIsComplex_" in d and d["_ArrayIsComplex_"]
+                is_complex = "_ArrayIsComplex_" in d and _flag(d["_ArrayIsComplex_"])
                 if "_ArrayZipData_" in d:
-                    # Decompress first
-                    newobj = d["_ArrayZipData_"]
-                    if isinstance(newobj, str):
-                        newobj = newobj.encode("ascii")
-                    if ("base64" in opt and opt["base64"]) or (
-                        "_ArrayZipType_" in d and d["_ArrayZipType_"] == "base64"
-                    ):
-                        newobj = base64.b64decode(newobj)
-                    if "_ArrayZipType_" in d and d["_ArrayZipType_"] != "base64":
-                        newobj = _decompress_data(
-                            newobj,
-                            d["_ArrayZipType_"],
-                            opt,
-                            d.get("_ArrayZipOffsets_"),
-                        )
-                    arraydata = np.frombuffer(bytearray(newobj), dtype=np.float64).reshape(
-                        d["_ArrayZipSize_"]
+                    zipsize = _dims(d["_ArrayZipSize_"])
+                    arraydata = (
+                        _preprocessed(d, opt, _np_dtype(d["_ArrayType_"]), zipsize, None, False, 1)
+                        .reshape(zipsize)
+                        .astype(np.float64)
                     )
                 else:
-                    arraydata = np.array(d["_ArrayData_"], dtype=np.float64)
+                    arraydata = np.array(_specials(d["_ArrayData_"]), dtype=np.float64)
                 if arraydata.ndim == 1:
                     nrows = 4 if is_complex else 3
                     nnz = len(arraydata) // nrows
@@ -558,110 +806,9 @@ def decode(d, opt=None, **kwargs):
                     vals = arraydata[2]
                 return scipy.sparse.csc_matrix((vals, (rows, cols)), shape=shape)
 
-            if isinstance(d["_ArraySize_"], str):
-                d["_ArraySize_"] = np.frombuffer(bytearray(d["_ArraySize_"]))
-            if "_ArrayZipData_" in d:
-                newobj = d["_ArrayZipData_"]
-                if (("base64" in opt) and (opt["base64"])) or (
-                    "_ArrayZipType_" in d and d["_ArrayZipType_"] == "base64"
-                ):
-                    newobj = base64.b64decode(newobj)
-                if "_ArrayZipType_" in d and d["_ArrayZipType_"] not in _zipper:
-                    raise Exception(
-                        "JData",
-                        "compression method {} is not supported".format(d["_ArrayZipType_"]),
-                    )
-                try:
-                    newobj = _decompress_data(
-                        newobj,
-                        d["_ArrayZipType_"],
-                        opt,
-                        d.get("_ArrayZipOffsets_"),
-                    )
-                except ImportError:
-                    print(
-                        'Warning: you must install "%s" to decompress a data record '
-                        "in this file, ignoring" % d["_ArrayZipType_"]
-                    )
-                    return copy.deepcopy(d) if opt["inplace"] else d
-                except Exception as err:
-                    raise ValueError(
-                        "%s decompression failed: %s" % (d["_ArrayZipType_"], err)
-                    )
-
-                newobj = np.frombuffer(bytearray(newobj), dtype=np.dtype(d["_ArrayType_"])).reshape(
-                    d["_ArrayZipSize_"]
-                )
-                # Handle sparse arrays
-                if "_ArrayIsSparse_" in d and d["_ArrayIsSparse_"]:
-                    try:
-                        import scipy.sparse
-                    except ImportError:
-                        raise ImportError(
-                            'To decode sparse JData arrays, install scipy: "pip install scipy"'
-                        )
-                    shape = (
-                        tuple(d["_ArraySize_"])
-                        if isinstance(d["_ArraySize_"], list)
-                        else (d["_ArraySize_"],)
-                    )
-                    is_complex = "_ArrayIsComplex_" in d and d["_ArrayIsComplex_"]
-                    if isinstance(newobj, np.ndarray):
-                        arraydata = newobj
-                    else:
-                        arraydata = np.array(newobj, dtype=np.float64)
-                    if arraydata.ndim == 1:
-                        nrows = 4 if is_complex else 3
-                        nnz = len(arraydata) // nrows
-                        arraydata = arraydata.reshape(nrows, nnz)
-                    rows = arraydata[0].astype(np.intp) - 1
-                    cols = arraydata[1].astype(np.intp) - 1
-                    if is_complex:
-                        vals = arraydata[2] + 1j * arraydata[3]
-                    else:
-                        vals = arraydata[2]
-                    newobj = scipy.sparse.csc_matrix((vals, (rows, cols)), shape=shape)
-                if "_ArrayIsComplex_" in d and newobj.shape[0] == 2:
-                    newobj = newobj[0] + 1j * newobj[1]
-                if "_ArrayOrder_" in d and (
-                    d["_ArrayOrder_"].lower() == "c"
-                    or d["_ArrayOrder_"].lower() == "col"
-                    or d["_ArrayOrder_"].lower() == "column"
-                ):
-                    newobj = newobj.reshape(d["_ArraySize_"], order="F")
-                else:
-                    newobj = newobj.reshape(d["_ArraySize_"])
-                if not hasattr(d["_ArraySize_"], "__iter__") and d["_ArraySize_"] == 1:
-                    newobj = newobj.item()
-                    return newobj
-                return newobj
-            elif "_ArrayData_" in d:
-                if isinstance(d["_ArrayData_"], str):
-                    newobj = np.frombuffer(d["_ArrayData_"], dtype=np.dtype(d["_ArrayType_"]))
-                else:
-                    newobj = np.asarray(d["_ArrayData_"], dtype=np.dtype(d["_ArrayType_"]))
-                if "_ArrayZipSize_" in d and newobj.shape[0] == 1:
-                    if isinstance(d["_ArrayZipSize_"], str):
-                        d["_ArrayZipSize_"] = np.frombuffer(bytearray(d["_ArrayZipSize_"]))
-                    newobj = newobj.reshape(d["_ArrayZipSize_"])
-                if "_ArrayIsComplex_" in d and newobj.shape[0] == 2:
-                    newobj = newobj[0] + 1j * newobj[1]
-                if "_ArrayOrder_" in d and (
-                    d["_ArrayOrder_"].lower() == "c"
-                    or d["_ArrayOrder_"].lower() == "col"
-                    or d["_ArrayOrder_"].lower() == "column"
-                ):
-                    newobj = newobj.reshape(d["_ArraySize_"], order="F")
-                else:
-                    newobj = newobj.reshape(d["_ArraySize_"])
-                if not hasattr(d["_ArraySize_"], "__iter__") and d["_ArraySize_"] == 1:
-                    newobj = newobj.item()
-                return newobj
-            else:
-                raise Exception(
-                    "JData",
-                    "one and only one of _ArrayData_ or _ArrayZipData_ is required",
-                )
+            return _decode_dense(d, opt)
+        elif "_EnumKey_" in d and "_EnumValue_" in d and opt.get("enum", True):
+            return _decode_enum(d, opt)
         elif "_DataLink_" in d:
             if opt["maxlinklevel"] > 0 and "_DataLink_" in d:
                 if isinstance(d["_DataLink_"], str):
