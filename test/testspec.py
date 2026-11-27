@@ -178,6 +178,18 @@ class TestRoots(unittest.TestCase):
             open(p, "wb").write(table + doc)
             self.assertEqual(jd.load(p), {"a": 7})
 
+    def test_bjdata_table_is_dropped_by_the_pure_python_decoder(self):
+        # older bjdata releases, when their C extension cannot load, return such roots as a list
+        try:
+            import bjdata
+            import bjdata.decoder
+        except ImportError:
+            self.skipTest("bjdata not installed")
+        from unittest import mock
+
+        with mock.patch.object(bjdata, "loadb", bjdata.decoder.loadb):
+            self.assertEqual(jd.loadbs(b"[[SU\x0bMmapVersionSU\x030.5]]{U\x01aU\x07}"), {"a": 7})
+
 
 if __name__ == "__main__":
     unittest.main()

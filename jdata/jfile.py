@@ -86,6 +86,10 @@ def _bjdata_roots(buf, **bjdkwargs):
     except TypeError:
         pass
     first = bjdata.loadb(buf, **bjdkwargs)
+    if isinstance(first, list) and first and _is_mmap_table(first[0]):
+        # the pure-Python decoder of those releases (also used when their C extension cannot
+        # load) returns the roots of such a file as one list
+        return first
     if _is_mmap_table(first):
         try:
             from bjdata.decoder import loadb as pyloadb
