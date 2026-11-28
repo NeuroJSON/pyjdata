@@ -1251,7 +1251,7 @@ def ai_summary(aidir, dsname):
     except (OSError, ValueError):
         return None
 
-    inner = payload.get(".datainfo")
+    inner = payload.get(".datainfo") if isinstance(payload, dict) else None
 
     if not isinstance(inner, dict):
         inner = payload if isinstance(payload, dict) else None
