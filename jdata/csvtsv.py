@@ -159,7 +159,7 @@ def load_csv_tsv(
                 # Convert numeric values in each row
                 converted_rows = []
                 for row in rows:
-                    converted_row = [group_column(cell) for cell in row]
+                    converted_row = [tonumbers(cell) for cell in row]
                     converted_rows.append(converted_row)
                 rows = converted_rows
 
