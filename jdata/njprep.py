@@ -19,7 +19,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 import numpy as np
 
 # Import jdata functions from the same package
-from .jfile import savejson, saveb, loadt, savejd, load, loadsnirf
+from .jfile import savet, saveb, loadt, savejd, load, loadsnirf
 from .jnifti import nii2jnii
 from .csvtsv import load_csv_tsv, is_enum_encoded, decode_enum_column, json2tsv
 import warnings
@@ -210,10 +210,11 @@ def _build_config(kwargs: Dict) -> Dict:
         env_val = os.environ.get(f"NJPREP_{key.upper()}")
         if env_val:
             config[key.upper()] = int(env_val)
-        if key in kwargs:
+        # None means "not given" (neuroj('convert') passes every option through)
+        if kwargs.get(key) is not None:
             config[key.upper()] = kwargs[key]
-    config["FALLBACK_URL"] = kwargs.get("fallback_url", os.environ.get("NJPREP_FALLBACK_URL", ""))
-    if "attach_url" in kwargs:
+    config["FALLBACK_URL"] = kwargs.get("fallback_url") or os.environ.get("NJPREP_FALLBACK_URL", "")
+    if kwargs.get("attach_url") is not None:
         config["ATTACH_URL_TEMPLATE"] = kwargs["attach_url"]
     return config
 
@@ -705,7 +706,7 @@ def _convert_nifti(
             "_DataLink_": f"{attach_url}{dsname}&size={attsize}&file={contenthash}{suffix}:$.NIFTIExtension"
         }
 
-    savejson(nii, outfile + ".jnii")
+    savet(nii, outfile + ".jnii")
     _register_hash(outputroot, dsname, contenthash, suffix, relpath2)
 
 
@@ -749,7 +750,7 @@ def _convert_snirf(
     extract_arrays(header)
 
     saveb(binary, attfile, encode=True, compression="zlib")
-    savejson(header, outfile + ".json")
+    savet(header, outfile + ".json")
     _register_hash(outputroot, dsname, contenthash, suffix, relpath2)
 
 
@@ -793,7 +794,7 @@ def _convert_mat(
                 }
                 for k in data
             }
-            savejson(link_data, outfile + ".json")
+            savet(link_data, outfile + ".json")
             _register_hash(outputroot, dsname, contenthash, suffix, relpath2)
 
 
