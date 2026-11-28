@@ -1079,7 +1079,7 @@ def decodedict(d0, **kwargs):
         dict: A new dictionary with all values decoded to native Python types.
     """
     d = dict(d0)
-    for k, v in d.items():
+    for k, v in d0.items():
         newkey = encode(k, **kwargs)
         d[newkey] = decode(v, **kwargs)
         if k != newkey:
@@ -1189,7 +1189,7 @@ def lz4encode(buf):
             "JData",
             'you must install "lz4" module to compress with this format',
         )
-    return lz4.compress(buf.tobytes(), lzma.FORMAT_ALONE)
+    return lz4.frame.compress(bytes(buf))
 
 
 # -------------------------------------------------------------------------------------
