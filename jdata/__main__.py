@@ -106,7 +106,7 @@ def main():
                 data = loadjd(path)
                 savejd(data, dest, **(vars(args)))
 
-            except RuntimeError as e:
+            except Exception as e:
                 print("Error: {}".format(e))
                 exit(1)
         else:
