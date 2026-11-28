@@ -146,9 +146,11 @@ def dataset2json(
 
         # Collect files from this dataset
         dspath = os.path.join(inputroot, ds)
+        # sorted: the same input converts the same way on every file system (of two files with
+        # the same content, the first is kept and the second linked to it)
         for root, dirs, files in os.walk(dspath):
-            dirs[:] = [d for d in dirs if not d.startswith(".")]
-            for f in files:
+            dirs[:] = sorted(d for d in dirs if not d.startswith("."))
+            for f in sorted(files):
                 all_files.append((ds, os.path.join(root, f)))
         result["datasets_processed"].append(ds)
 
@@ -1018,15 +1020,15 @@ def _mergejson(folder: str) -> None:
     """
     print(f"Merging JSON files in {folder}")
 
-    for subfolder in glob.glob(os.path.join(folder, "*/")):
+    for subfolder in sorted(glob.glob(os.path.join(folder, "*/"))):
         subfolder_name = os.path.basename(subfolder.rstrip("/\\"))
         if subfolder_name.startswith("."):
             continue
 
         result = {}
         for root, dirs, files in os.walk(subfolder):
-            dirs[:] = [d for d in dirs if not d.startswith(".")]
-            for fname in files:
+            dirs[:] = sorted(d for d in dirs if not d.startswith("."))
+            for fname in sorted(files):
                 if not fname.endswith((".json", ".jnii", ".jnirs")):
                     continue
                 fpath = os.path.join(root, fname)
@@ -1060,7 +1062,7 @@ def _bids2json(outputroot: str, dsname: str) -> None:
     dspath = os.path.join(outputroot, dsname)
     result = {}
 
-    for item in os.listdir(dspath):
+    for item in sorted(os.listdir(dspath)):
         if item.startswith("."):
             continue
         itempath = os.path.join(dspath, item)
