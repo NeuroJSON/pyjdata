@@ -989,18 +989,19 @@ def loadjson(fname, **kwargs):
     return loadt(fname, **kwargs)
 
 
-def savejson(fname, **kwargs):
+def savejson(data, fname, **kwargs):
     """
     Save data to a text-based JSON file. Alias for savet().
 
     Args:
+        data: The Python data structure to save.
         fname (str): Output JSON file path.
         **kwargs: Options passed to savet().
 
     Returns:
         None
     """
-    return savet(fname, **kwargs)
+    return savet(data, fname, **kwargs)
 
 
 def loadbj(fname, **kwargs):
@@ -1268,9 +1269,10 @@ def savejd(data, filename, suffix=None, **kwargs):
     if suffix:
         fileext = suffix
 
-    # JSON/JData files
+    # JSON/JData files (savet/saveb, not save: save() looks at the file's own extension,
+    # not at suffix)
     if fileext in jext["t"]:
-        return save(data, filename, **kwargs)
+        return savet(data, filename, **kwargs)
 
     # UBJSON files
     elif fileext == ".ubj":
@@ -1301,7 +1303,7 @@ def savejd(data, filename, suffix=None, **kwargs):
 
     # Binary JData files
     elif fileext in jext["b"]:
-        return save(data, filename, **kwargs)
+        return saveb(data, filename, **kwargs)
 
     # Unsupported format - load as raw text
     else:
@@ -1390,7 +1392,8 @@ def loadsnirf(fname: str, **kwargs) -> Dict:
         format_arg = list(kwargs.values())[0]
         data = snirfdecode(data, format_arg)
     else:
-        data = snirfdecode(data, **kwargs)
+        # the format option ('snirf' or 'jsnirf') is snirfdecode's second input
+        data = snirfdecode(data, *([kwargs["format"]] if "format" in kwargs else []))
 
     # Handle output file if specified
     outfile = kwargs.get("filename", "")
@@ -1532,7 +1535,8 @@ def savesnirf(data: Dict, outfile: str, **kwargs):
             data["nirs"] = _forceindex(data["nirs"], "stim")
             data["nirs"] = _forceindex(data["nirs"], "aux")
 
-            save(data, outfile, **kwargs)
+            # saveh5, not save: save() sends .snirf files back to savesnirf
+            saveh5(data, outfile, **kwargs)
 
         elif re.search(r"\.[Jj][Nn][Ii][Rr][Ss]$", outfile) or re.search(
             r"\.[Jj][Ss][Oo][Nn]$", outfile
