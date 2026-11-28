@@ -215,6 +215,10 @@ def nii2jnii(filename, format="jnii", *varargin, **kwargs):
             offset = int(nii["hdr"]["vox_offset"][0])
             nii["img"] = np.frombuffer(gzdata[offset : offset + imgbytenum], dtype=nii["datatype"])
 
+    # the voxels are in the file's byte order, like its header
+    if dataendian != sys.byteorder:
+        nii["img"] = nii["img"].byteswap()
+
     shape = nii["hdr"]["dim"][1 : nii["hdr"]["dim"][0] + 1]
     expected = int(np.prod(shape))
     if nii["img"].size != expected:
@@ -1289,6 +1293,7 @@ def jnifticreate(*args, **kwargs):
     if len(args) == 0:
         return jnii
 
+    jnii["NIFTIHeader"] = {}
     img = None
     pid = 0
     if not isinstance(args[0], str):
