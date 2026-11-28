@@ -727,15 +727,17 @@ def _split_path(path):
 
 def _set_nested(data, parts, value):
     for i, part in enumerate(parts[:-1]):
+        # a missing container is a list when the next part is an index, else a dict
+        empty = [] if isinstance(parts[i + 1], int) else {}
         if isinstance(part, int):
             while len(data) <= part:
-                data.append({})
+                data.append(None)
             if data[part] is None:
-                data[part] = {}
+                data[part] = empty
             data = data[part]
         else:
             if part not in data or data[part] is None:
-                data[part] = {}
+                data[part] = empty
             data = data[part]
 
     lastpart = parts[-1]
