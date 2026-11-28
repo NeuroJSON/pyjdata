@@ -514,8 +514,10 @@ def _polars_table(df):
             # the codes from the values: polars has changed how it exposes its categories;
             # an Enum keeps its fixed category order, a Categorical the order of appearance
             vals = s.cast(str).to_list()
-            fixed = getattr(s.dtype, "categories", None)
-            fixed = list(fixed) if fixed is not None else []
+            # (only an Enum has a fixed list, a Series; a Categorical's .categories is, from
+            # polars 1.32, a registry whose __getitem__ answers every index: list() never ends)
+            fixed = getattr(s.dtype, "categories", None) if dt.startswith("Enum") else None
+            fixed = fixed.to_list() if hasattr(fixed, "to_list") else []
             keys = OrderedDict((k, i) for i, k in enumerate(fixed))
             codes = [-1 if v is None else keys.setdefault(v, len(keys)) for v in vals]
             cols.append(_enum(list(keys), np.array(codes, dtype=np.int64)))
