@@ -30,6 +30,10 @@ jobs:
       - name: Basic test
         run: |
           python -m unittest discover -v test
+      - name: Test with pandas, xarray, pyarrow, polars and Pillow
+        run: |
+          pip install pandas xarray pyarrow polars pillow
+          python -m unittest -v test.testjtypes
       - name: Codec benchmark
         if: matrix.python-version != '3.7' && matrix.python-version != '3.8' && matrix.python-version == '3.9'
         run: |

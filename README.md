@@ -20,6 +20,7 @@
 - [How to build](#how-to-build)
 - [How to use](#how-to-use)
 - [Advanced interfaces](#advanced-interfaces)
+- [Saving other Python objects](#saving-other-python-objects)
 - [Reading JSON via REST-API](#reading-json-via-rest-api)
 - [Using JSONPath to access and query complex datasets](#using-jsonpath-to-access-and-query-complex-datasets)
 - [Downloading and caching `_DataLink_` referenced external data files](#downloading-and-caching-_datalink_-referenced-external-data-files)
@@ -280,6 +281,56 @@ the option to `jdata.encode` or `jdata.save` function; `jdata.load` or `jdata.de
 decompress the data based on the `_ArrayZipType_` annotation present in the data. Only `blosc2`
 compression methods support multi-threading. To set the thread number, one should define an `nthread`
 value in the option (`opt`) for both encoding and decoding.
+
+## Saving other Python objects
+
+Besides numpy arrays, `encode()` (and therefore `save()`/`savejd()`) converts the data types of
+other Python libraries to the JData construct that fits them. It recognises an object by the
+protocol it provides, or its class by name, so none of those libraries is imported unless one of
+their objects is passed in:
+
+| Object | Stored as |
+|---|---|
+| arrays of other libraries: `torch.Tensor`, cupy, jax, PIL images, `memoryview`, `array.array`, anything with `__array__`, `__dlpack__` or the buffer protocol | N-D array (`_ArrayType_`); a GPU tensor is copied to the host, `bfloat16` stored as `single` |
+| tables: `pandas.DataFrame`, `polars.DataFrame`, `pyarrow.Table`, numpy structured arrays, anything with `__arrow_c_stream__` or `__dataframe__` | table: a structure of arrays in `_TableData_` (typed, compressible columns), row labels in `_TableRows_`, index columns in `_TableIndex_` |
+| labeled arrays: `xarray.DataArray`, `pandas.Series` | N-D array with `_ArrayLabel_`, `_ArrayCoords_` and `_ArrayUnits_` |
+| categoricals: `pandas.Categorical`, category/dictionary columns, numpy string arrays with few distinct values | enumeration (`_EnumKey_`/`_EnumValue_`, `_EnumOrdered_`) |
+| `xarray.Dataset`, dataclasses, attrs classes, pydantic models, namedtuples | object of their fields |
+| numpy object arrays | a number array if they hold numbers, one stacked array if they hold equal-shaped arrays, otherwise nested lists of their elements (as jsonlab stores MATLAB cell arrays) |
+| `datetime`/`date`/`time`, `datetime64` | ISO 8601 strings |
+| `timedelta`, `timedelta64` | seconds |
+| `Decimal`, `UUID`, `Path`, `Enum` | strings (an `int`/`str` enum by its value) |
+
+The class of a converted object is recorded in `"_DataInfo_": {"PythonClass": ...}` (set
+`typeinfo=False` to omit it). Loading gives numpy arrays, dicts and lists by default (a table as a
+dict of its columns), which is also what MATLAB/jsonlab reads; `restore=True` rebuilds the
+original objects:
+
+```
+import jdata as jd, pandas as pd, torch
+
+df = pd.DataFrame({'name': ['a', 'b'], 'age': [21, 22], 'sex': pd.Categorical(['M', 'F'])})
+jd.save({'table': df, 'weights': torch.randn(3, 4)}, 'data.jdb')
+
+jd.load('data.jdb')                  # {'table': {'name': [...], 'age': array(...), ...}, 'weights': array(...)}
+jd.load('data.jdb', restore=True)    # {'table': DataFrame, 'weights': tensor}
+```
+
+To save a table in the row form jsonlab reads as a MATLAB `table`, use `table='records'`
+(`_TableCols_`/`_TableRecords_`).
+
+A class can control how it is saved by defining `__jdata__()` (returning anything `encode()`
+handles) and, to be restored, a `__from_jdata__(d)` classmethod. Classes you do not own can be
+registered, by the class or by its name without importing it:
+
+```
+jd.register(MyDataclass)             # saved by its fields, rebuilt by restore=True
+jd.register('torch.nn.Parameter', encode=lambda p: p.detach().numpy(),
+            decode=lambda a: torch.nn.Parameter(torch.from_numpy(a)))
+```
+
+Only the classes known to `jdata` and those registered are rebuilt: a class named in a file is
+never imported or constructed from that name, so loading an untrusted file does not run its code.
 
 ## Reading JSON via REST-API
 

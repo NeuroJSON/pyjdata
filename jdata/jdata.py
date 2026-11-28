@@ -38,6 +38,11 @@ import os
 import re
 from .jpath import jsonpath
 import lzma
+from collections import OrderedDict
+from . import jtypes as _jtypes
+
+_PLAIN = _jtypes._PLAIN
+_NDARRAY = np.ndarray
 
 ##====================================================================================
 ## global variables
@@ -457,6 +462,12 @@ def encode(d, opt=None, **kwargs):
                     'you must install "blosc2" module to compress with this format',
                 )
 
+    t = type(d)
+    if t not in _PLAIN or (t is _NDARRAY and d.dtype.kind not in "biufc"):
+        low = _jtypes.lower(d, opt)
+        if low is not None:
+            return _encode_lowered(low, opt)
+
     if isinstance(d, float):
         if np.isnan(d):
             return "_NaN_"
@@ -595,6 +606,31 @@ def encode(d, opt=None, **kwargs):
         return newobj
     else:
         return copy.deepcopy(d) if opt["inplace"] else d
+
+
+def _encode_lowered(low, opt):
+    """An object converted by jtypes.lower() -- (value, info) -- as JData: the value encoded,
+    a labeled array with _ArrayLabel_/_ArrayCoords_/_ArrayUnits_, and the class recorded in
+    _DataInfo_ (unless typeinfo=False)"""
+    val, info = low
+    if isinstance(val, _jtypes._Labeled):
+        out = encode(val.values, **opt)
+        if isinstance(out, dict):
+            out["_ArrayLabel_"] = val.labels
+            if val.coords is not None:
+                out["_ArrayCoords_"] = [encode(c, **opt) for c in val.coords]
+            if val.units:
+                out["_ArrayUnits_"] = val.units
+    else:
+        if opt.get("table") == "records" and isinstance(val, dict) and "_TableData_" in val:
+            val = _jtypes.records(val)
+        out = encode(val, **opt)
+    if info and opt.get("typeinfo", True) and isinstance(out, dict):
+        out = OrderedDict(
+            [("_DataInfo_", encode(info, **opt))]
+            + [(k, v) for k, v in out.items() if k != "_DataInfo_"]
+        )
+    return out
 
 
 ##====================================================================================
@@ -785,6 +821,11 @@ def _decode_dense(d, opt):
     jdt = str(d["_ArrayType_"])
     dtype = _np_dtype(jdt)
     asize = d.get("_ArraySize_")
+    if d.get("_ArrayShape_") == "range" and "_ArrayData_" in d and len(_dims(asize) or []) == 1:
+        # a 1-D range: [start, end], both included
+        ends = np.asarray(_specials(d["_ArrayData_"]), dtype=np.float64).ravel()
+        vals = np.linspace(ends[0], ends[-1], _dims(asize)[0])
+        return (np.rint(vals) if dtype.kind in "iub" else vals).astype(dtype)
     scalar = not isinstance(asize, (list, tuple, np.ndarray, str, bytes)) and asize == 1
     size = _dims(asize) if asize is not None else None
     cpx = "_ArrayIsComplex_" in d and _flag(d["_ArrayIsComplex_"])
@@ -855,10 +896,16 @@ def decode(d, opt=None, **kwargs):
             base64 (bool): If True, expect base64-encoded compressed data.
             inplace (bool): If True, make deep copies to avoid mutating input.
             maxlinklevel (int): Maximum depth for resolving '_DataLink_' references.
+            restore (bool): If True, rebuild the objects whose class encode() recorded in
+                "_DataInfo_" (torch tensors, pandas/polars/pyarrow tables, xarray arrays,
+                PIL images, ... and the classes added with jtypes.register()); a labeled
+                array becomes an xarray.DataArray and a table a pandas.DataFrame when those
+                import. Default False: numpy arrays, dicts and lists.
 
     Returns:
         The decoded native Python data structure with numpy arrays, complex numbers,
-        and special floats restored.
+        and special floats restored. A table (_TableData_ or _TableRecords_) is a dict of
+        its columns.
 
     Examples:
         >>> decode('_NaN_')
@@ -888,73 +935,147 @@ def decode(d, opt=None, **kwargs):
     elif isinstance(d, tuple) or isinstance(d, frozenset):
         return decodelist(list(d), **opt)
     elif isinstance(d, dict):
-        if "_ArrayType_" in d:
-            # Early intercept for sparse arrays
-            if "_ArrayIsSparse_" in d and _flag(d["_ArrayIsSparse_"]):
-                try:
-                    import scipy.sparse
-                except ImportError:
-                    raise ImportError('To decode sparse JData, install scipy: "pip install scipy"')
-                shape = (
-                    tuple(d["_ArraySize_"])
-                    if isinstance(d["_ArraySize_"], list)
-                    else (d["_ArraySize_"],)
-                )
-                is_complex = "_ArrayIsComplex_" in d and _flag(d["_ArrayIsComplex_"])
-                if "_ArrayZipData_" in d:
-                    zipsize = _dims(d["_ArrayZipSize_"])
-                    arraydata = (
-                        _preprocessed(d, opt, _np_dtype(d["_ArrayType_"]), zipsize, None, False, 1)
-                        .reshape(zipsize)
-                        .astype(np.float64)
-                    )
-                else:
-                    arraydata = np.array(_specials(d["_ArrayData_"]), dtype=np.float64)
-                if arraydata.ndim == 1:
-                    nrows = 4 if is_complex else 3
-                    nnz = len(arraydata) // nrows
-                    arraydata = arraydata.reshape(nrows, nnz)
-                rows = arraydata[0].astype(np.intp) - 1
-                cols = arraydata[1].astype(np.intp) - 1
-                if is_complex:
-                    vals = arraydata[2] + 1j * arraydata[3]
-                else:
-                    vals = arraydata[2]
-                return scipy.sparse.csc_matrix((vals, (rows, cols)), shape=shape)
-
-            return _decode_dense(d, opt)
-        elif "_EnumKey_" in d and "_EnumValue_" in d and opt.get("enum", True):
-            return _decode_enum(d, opt)
-        elif "_DataLink_" in d:
-            if opt["maxlinklevel"] > 0 and "_DataLink_" in d:
-                if isinstance(d["_DataLink_"], str):
-                    datalink = d["_DataLink_"]
-                    if re.search("\:\$", datalink):
-                        ref = re.search(
-                            "^(?P<proto>[a-zA-Z]+://)*(?P<path>.+)(?P<delim>\:)()*(?P<jsonpath>(?<=:)\$\d*\.*.*)*",
-                            datalink,
-                        )
-                    else:
-                        ref = re.search(
-                            "^(?P<proto>[a-zA-Z]+://)*(?P<path>.+)(?P<delim>\:)*(?P<jsonpath>(?<=:)\$\d*\..*)*",
-                            datalink,
-                        )
-                    if ref and ref.group("path"):
-                        uripath = ref.group("proto") + ref.group("path")
-                        newobj, fname = jdlink(uripath)
-                        if os.path.exists(fname):
-                            opt["maxlinklevel"] = opt["maxlinklevel"] - 1
-                            if ref.group("jsonpath"):
-                                newobj = jsonpath(newobj, ref.group("jsonpath"))
-                        return newobj
-                    else:
-                        raise Exception(
-                            "JData",
-                            "_DataLink_ contains invalid URL",
-                        )
-        return decodedict(d, **opt)
+        out = _decode_dict(d, opt)
+        if opt.get("restore") and (
+            "_DataInfo_" in d or isinstance(out, (_jtypes._LabeledValue, _jtypes._TableValue))
+        ):
+            return _jtypes.restore(out, d, opt)
+        return _jtypes._plain(out)
     else:
         return copy.deepcopy(d) if opt["inplace"] else d
+
+
+def _decode_dict(d, opt):
+    """decode() of a dict"""
+    from .jfile import jdlink
+
+    if "_ArrayType_" in d:
+        # Early intercept for sparse arrays
+        if "_ArrayIsSparse_" in d and _flag(d["_ArrayIsSparse_"]):
+            try:
+                import scipy.sparse
+            except ImportError:
+                raise ImportError('To decode sparse JData, install scipy: "pip install scipy"')
+            shape = (
+                tuple(d["_ArraySize_"])
+                if isinstance(d["_ArraySize_"], list)
+                else (d["_ArraySize_"],)
+            )
+            is_complex = "_ArrayIsComplex_" in d and _flag(d["_ArrayIsComplex_"])
+            if "_ArrayZipData_" in d:
+                zipsize = _dims(d["_ArrayZipSize_"])
+                arraydata = (
+                    _preprocessed(d, opt, _np_dtype(d["_ArrayType_"]), zipsize, None, False, 1)
+                    .reshape(zipsize)
+                    .astype(np.float64)
+                )
+            else:
+                arraydata = np.array(_specials(d["_ArrayData_"]), dtype=np.float64)
+            if arraydata.ndim == 1:
+                nrows = 4 if is_complex else 3
+                nnz = len(arraydata) // nrows
+                arraydata = arraydata.reshape(nrows, nnz)
+            rows = arraydata[0].astype(np.intp) - 1
+            cols = arraydata[1].astype(np.intp) - 1
+            if is_complex:
+                vals = arraydata[2] + 1j * arraydata[3]
+            else:
+                vals = arraydata[2]
+            return scipy.sparse.csc_matrix((vals, (rows, cols)), shape=shape)
+
+        out = _decode_dense(d, opt)
+        if "_ArrayLabel_" in d and opt.get("restore"):
+            coords = d.get("_ArrayCoords_")
+            units = d.get("_ArrayUnits_")
+            out = _jtypes._LabeledValue(
+                values=out,
+                labels=[str(x) for x in decode(d["_ArrayLabel_"], **opt)],
+                coords=[decode(c, **opt) for c in coords] if coords is not None else None,
+                units=[units] * np.ndim(out) if isinstance(units, str) else units,
+            )
+        return out
+    elif "_TableData_" in d or "_TableRecords_" in d:
+        return _decode_table(d, opt)
+    elif "_EnumKey_" in d and "_EnumValue_" in d and opt.get("enum", True):
+        return _decode_enum(d, opt)
+    elif "_DataLink_" in d:
+        if opt["maxlinklevel"] > 0 and "_DataLink_" in d:
+            if isinstance(d["_DataLink_"], str):
+                datalink = d["_DataLink_"]
+                if re.search("\:\$", datalink):
+                    ref = re.search(
+                        "^(?P<proto>[a-zA-Z]+://)*(?P<path>.+)(?P<delim>\:)()*(?P<jsonpath>(?<=:)\$\d*\.*.*)*",
+                        datalink,
+                    )
+                else:
+                    ref = re.search(
+                        "^(?P<proto>[a-zA-Z]+://)*(?P<path>.+)(?P<delim>\:)*(?P<jsonpath>(?<=:)\$\d*\..*)*",
+                        datalink,
+                    )
+                if ref and ref.group("path"):
+                    uripath = ref.group("proto") + ref.group("path")
+                    newobj, fname = jdlink(uripath)
+                    if os.path.exists(fname):
+                        opt["maxlinklevel"] = opt["maxlinklevel"] - 1
+                        if ref.group("jsonpath"):
+                            newobj = jsonpath(newobj, ref.group("jsonpath"))
+                    return newobj
+                else:
+                    raise Exception(
+                        "JData",
+                        "_DataLink_ contains invalid URL",
+                    )
+    return decodedict(d, **opt)
+
+
+def _decode_table(d, opt):
+    """A table -- structure of arrays (_TableData_) or rows (_TableCols_/_TableRecords_) --
+    as a dict of its columns"""
+    if "_TableData_" in d:
+        cols = decode(d["_TableData_"], **opt)
+        if not isinstance(cols, dict):  # an array of structures
+            recs = cols if isinstance(cols, list) else [cols]
+            names = []
+            for r in recs:
+                names += [k for k in r if k not in names]
+            cols = OrderedDict((n, [r.get(n) for r in recs]) for n in names)
+        return _jtypes._TableValue((k, _as_column(v)) for k, v in cols.items())
+    recs = decode(d["_TableRecords_"], **opt)
+    names = d.get("_TableCols_") or []
+    if isinstance(names, str):
+        names = [names]
+    names = [n.get("DataName", "") if isinstance(n, dict) else str(n) for n in names]
+    if isinstance(recs, np.ndarray) and recs.dtype.names:
+        columns = [recs[n] for n in recs.dtype.names]
+        names = names or list(recs.dtype.names)
+    elif isinstance(recs, np.ndarray):
+        recs = recs.reshape(recs.shape[0], -1) if recs.ndim else recs.reshape(1, 1)
+        columns = [recs[:, j] for j in range(recs.shape[1])]
+    else:
+        recs = recs if isinstance(recs, list) else [recs]
+        recs = [list(r) if isinstance(r, (list, np.ndarray)) else [r] for r in recs]
+        width = max([len(r) for r in recs] or [0])
+        columns = [[r[j] if j < len(r) else None for r in recs] for j in range(width)]
+    names = [
+        names[j] if j < len(names) and names[j] else "Var%d" % (j + 1) for j in range(len(columns))
+    ]
+    return _jtypes._TableValue((n, _as_column(c)) for n, c in zip(names, columns))
+
+
+def _as_column(c):
+    """A decoded column: a list of numbers (or of booleans) as a numpy array"""
+    if isinstance(c, list) and c and all(isinstance(v, (bool, np.bool_)) for v in c):
+        return np.asarray(c, dtype=bool)
+    if (
+        isinstance(c, list)
+        and c
+        and all(
+            isinstance(v, (int, float, np.number)) and not isinstance(v, (bool, np.bool_))
+            for v in c
+        )
+    ):
+        return np.asarray(c)
+    return c
 
 
 ##====================================================================================

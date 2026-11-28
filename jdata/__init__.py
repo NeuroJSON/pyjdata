@@ -25,9 +25,20 @@ into JData compatible dict-based objects
 * python bytes/bytearray objects ==> unchanged (JData/JSON bytestream)
 * python set objects ==> unchanged (JData/JSON arrays)
 * python complex numbers and complex arrays ==> JData complex array objects
-* numpy.ndarray objects ==> JData array objects
-* python tables ==> JData table objects
-* pandas.DataFrame objects ==> JData table objects
+* numpy.ndarray objects ==> JData array objects (object, string, structured and
+  datetime arrays included)
+* arrays of other libraries (torch, cupy, jax, PIL, ... anything with __array__,
+  __dlpack__ or the buffer protocol) ==> JData array objects
+* tables (pandas, polars, pyarrow, or anything with __dataframe__ or
+  __arrow_c_stream__) ==> JData table objects (_TableData_)
+* labeled arrays (xarray.DataArray, pandas.Series) ==> JData arrays with _ArrayLabel_,
+  _ArrayCoords_ and _ArrayUnits_
+* categoricals ==> JData enumerations (_EnumKey_/_EnumValue_)
+* dataclasses, attrs classes, pydantic models, namedtuples ==> JData objects
+* objects with a __jdata__() method, and classes added with register()
+
+The class of a converted object is kept in "_DataInfo_"; decode(..., restore=True)
+rebuilds it, for the classes jdata knows and those added with register().
 
 The JData-encoded data object can then be decoded using ``decode``
 to restore the original data types
@@ -56,6 +67,7 @@ from . import njdigest
 from . import njbids
 from . import njcouch
 from . import njdoi
+from . import jtypes
 
 # Re-export all public functions from submodules
 from .jdata import *
@@ -79,6 +91,7 @@ from .njdigest import *
 from .njbids import *
 from .njcouch import *
 from .njdoi import *
+from .jtypes import *
 
 # njcli is deliberately not star-imported: its `main` is a console entry point,
 # not part of the library API.
@@ -106,6 +119,7 @@ __all__ = (
     + njbids.__all__
     + njcouch.__all__
     + njdoi.__all__
+    + jtypes.__all__
     + [
         "jdata",
         "jfile",
@@ -128,6 +142,7 @@ __all__ = (
         "njbids",
         "njcouch",
         "njdoi",
+        "jtypes",
     ]
 )
 
