@@ -185,7 +185,25 @@ def loadh5(filename, *args, **kwargs) -> Union[Dict, Tuple[Dict, Dict]]:
                             sub_data, axes=tuple(range(sub_data.ndim - 1, -1, -1))
                         )
 
-                sub_data = fix_data(sub_data, attr, inputdata["opt"])
+                if isinstance(sub_data, (np.ndarray, np.void)) and sub_data.dtype.names:
+                    # a compound dataset (a complex array as saveh5 writes it: a Real/Imag
+                    # pair of members, or a sparse one) as a dict of its members, which
+                    # fix_data combines; any other compound dataset is kept as read
+                    members = {}
+                    for fname in sub_data.dtype.names:
+                        val = np.asarray(sub_data[fname])
+                        members[fname] = val.item() if val.ndim == 0 else val
+                    fixed = fix_data(members, attr, inputdata["opt"])
+                    if not isinstance(fixed, dict):
+                        if (
+                            isinstance(fixed, np.ndarray)
+                            and fixed.ndim > 1
+                            and inputdata["opt"]["dotranspose"]
+                        ):
+                            fixed = np.transpose(fixed, axes=tuple(range(fixed.ndim - 1, -1, -1)))
+                        sub_data = fixed
+                else:
+                    sub_data = fix_data(sub_data, attr, inputdata["opt"])
 
                 data[name] = sub_data
                 meta[name] = attr
@@ -284,13 +302,13 @@ def loadh5(filename, *args, **kwargs) -> Union[Dict, Tuple[Dict, Dict]]:
     elif len(args) == 1:
         path = args[0]
 
+    # Merge kwargs into opt (before the defaults below, which read them)
+    opt.update(kwargs)
+
     # Set default options
     opt["dotranspose"] = opt.get("Transpose", opt.get("transpose", 0))
     opt["stringarray"] = opt.get("StringArray", opt.get("stringarray", 0))
     opt["rootpath"] = path
-
-    # Merge kwargs into opt
-    opt.update(kwargs)
 
     # Handle file opening
     if isinstance(filename, h5py.File):
@@ -321,7 +339,7 @@ def loadh5(filename, *args, **kwargs) -> Union[Dict, Tuple[Dict, Dict]]:
         if path:
             try:
                 # Try to open as group first
-                if path in loc:
+                if path in loc and isinstance(loc[path], h5py.Group):
                     rootgid = loc[path]
                     data, meta = load_one(rootgid, opt)
                 else:
@@ -440,7 +458,9 @@ def saveh5(data: Any, fname, *args, **kwargs):
             return struct2h5(name, item, handle, level, opt)
         elif isinstance(item, (str, bytes)):
             return mat2h5(name, item, handle, level, opt)
-        elif isinstance(item, (bool, int, float, complex, np.ndarray)):
+        elif isinstance(item, (bool, int, float, complex, np.ndarray, np.generic)):
+            return mat2h5(name, item, handle, level, opt)
+        elif hasattr(item, "tocoo"):  # a scipy sparse matrix
             return mat2h5(name, item, handle, level, opt)
         else:
             return OrderedDict()
@@ -543,6 +563,21 @@ def saveh5(data: Any, fname, *args, **kwargs):
 
         is1dvector = False
 
+        if issparse(item):
+            # a sparse matrix: its nonzeros by their 1-based column-major linear index
+            # (the SparseIndex/Real/Imag compound loadh5 reads back)
+            coo = item.tocoo()
+            sparse_data = {
+                "Size": list(coo.shape),
+                "SparseIndex": coo.col.astype(np.uint64) * np.uint64(coo.shape[0])
+                + coo.row.astype(np.uint64)
+                + np.uint64(1),
+                "Real": coo.data.real,
+            }
+            if np.iscomplexobj(coo.data):
+                sparse_data["Imag"] = coo.data.imag
+            return sparse2h5(name, sparse_data, handle, level, opt)
+
         # Convert to numpy array if needed
         if not isinstance(item, np.ndarray):
             if isinstance(item, (list, tuple)):
@@ -581,51 +616,25 @@ def saveh5(data: Any, fname, *args, **kwargs):
 
         # Handle complex numbers
         if isinstance(item, np.ndarray) and np.iscomplexobj(item):
-            if issparse(item):
-                # Handle complex sparse arrays
-                idx = find(item)
-                sparse_data = {
-                    "Size": item.shape,
-                    "SparseIndex": idx[0] * item.shape[1]
-                    + idx[1]
-                    + 1,  # Convert to 1-based linear index
-                    "Real": item.data.real,
-                    "Imag": item.data.imag,
-                }
-                return sparse2h5(name, sparse_data, handle, level, opt)
-            else:
-                # Handle complex dense arrays
-                if not (
-                    "complexformat" in opt
-                    and isinstance(opt["complexformat"], list)
-                    and len(opt["complexformat"]) == 2
-                ):
-                    opt["complexformat"] = ["Real", "Imag"]
+            # Handle complex dense arrays
+            if not (
+                "complexformat" in opt
+                and isinstance(opt["complexformat"], list)
+                and len(opt["complexformat"]) == 2
+            ):
+                opt["complexformat"] = ["Real", "Imag"]
 
-                # Create compound datatype for complex numbers
-                complex_data = np.empty(
-                    item.shape,
-                    dtype=[
-                        (opt["complexformat"][0], item.real.dtype),
-                        (opt["complexformat"][1], item.imag.dtype),
-                    ],
-                )
-                complex_data[opt["complexformat"][0]] = item.real
-                complex_data[opt["complexformat"][1]] = item.imag
-                item = complex_data
-
-        # Handle real arrays including sparse
-        elif isinstance(item, np.ndarray) and issparse(item):
-            # Handle real sparse arrays
-            idx = find(item)
-            sparse_data = {
-                "Size": item.shape,
-                "SparseIndex": idx[0] * item.shape[1]
-                + idx[1]
-                + 1,  # Convert to 1-based linear index
-                "Real": item.data,
-            }
-            return sparse2h5(name, sparse_data, handle, level, opt)
+            # Create compound datatype for complex numbers
+            complex_data = np.empty(
+                item.shape,
+                dtype=[
+                    (opt["complexformat"][0], item.real.dtype),
+                    (opt["complexformat"][1], item.imag.dtype),
+                ],
+            )
+            complex_data[opt["complexformat"][0]] = item.real
+            complex_data[opt["complexformat"][1]] = item.imag
+            item = complex_data
 
         # Determine dataset shape
         if isinstance(item, np.ndarray):
@@ -651,6 +660,7 @@ def saveh5(data: Any, fname, *args, **kwargs):
                 ds = handle.create_dataset(
                     name,
                     shape,
+                    data=item.decode("utf-8") if isinstance(item, bytes) else item,
                     dtype=dt,
                     compression=compression,
                     compression_opts=compression_opts,
@@ -787,12 +797,9 @@ def saveh5(data: Any, fname, *args, **kwargs):
     opt["scalar"] = opt.get("Scalar", opt.get("scalar", 1))
     opt["skipempty"] = False  # h5py handles empty datasets
 
-    # Handle root name
+    # Handle root name; as in easyh5, rootname='' saves to the file's root group
     if "rootname" in opt:
         rootname = "/" + opt["rootname"]
-
-    if rootname.endswith("/"):
-        rootname = rootname + "data"
 
     # Apply JData encoding if requested
     if opt.get("JData", opt.get("jdata", 0)):
@@ -913,6 +920,14 @@ def regrouph5(root: Union[Dict, Any], *args) -> Dict:
         # Filter names if dictionary filter is provided
         group_names = list(newnames.keys())
         if dict_filter:
+            # indexed fields outside the filter are kept as they are
+            for name in group_names:
+                if name not in dict_filter:
+                    for num in newnames[name]:
+                        dataname = f"{name}{num}"
+                        for k in range(len(root_list)):
+                            obj = root_list[k][dataname]
+                            data[k][dataname] = regrouph5(obj) if isinstance(obj, dict) else obj
             group_names = [name for name in group_names if name in dict_filter]
 
         # Process grouped fields in reverse order to maintain field positions
