@@ -400,6 +400,22 @@ def encode(d, opt=None, **kwargs):
                 full extent), or "auto" (auto_chunks(): N-D tiles of about
                 256 KiB-1 MiB for arrays of 2 MiB or more, one payload for the rest).
             inplace (bool): If True, make deep copies to avoid mutating input.
+            nanstring (bool): write NaN and Inf as the strings "_NaN_", "_Inf_" and "-_Inf_",
+                which JSON needs (default True); saveb() sets False, as BJData stores them as
+                IEEE 754 values.
+            typeinfo (bool): record the class of a converted object (a torch tensor, a
+                pandas DataFrame, a dataclass, ...) in "_DataInfo_" so that
+                decode(..., restore=True) can rebuild it. Default True.
+            table (str): how a table (pandas, polars, pyarrow, a structured array) is
+                written: "columns" (default; _TableData_, a structure of arrays: typed,
+                compressible, categoricals as enumerations) or "records" (_TableCols_ /
+                _TableRecords_ rows, which jsonlab reads as a MATLAB table).
+
+    Other Python objects are converted first (see jdata.jtypes): arrays of other
+    libraries (anything with __array__, __dlpack__ or the buffer protocol), tables,
+    labeled arrays (xarray, pandas.Series), categoricals, dataclasses, attrs classes,
+    pydantic models, namedtuples, enums, dates, objects with a __jdata__() method and
+    the classes added with register().
 
     Returns:
         The JData-annotated version of the input. Numpy arrays become dicts with
@@ -469,6 +485,8 @@ def encode(d, opt=None, **kwargs):
             return _encode_lowered(low, opt)
 
     if isinstance(d, float):
+        if not opt.get("nanstring", True):
+            return d  # binary JData stores NaN and Inf as IEEE 754 values
         if np.isnan(d):
             return "_NaN_"
         elif np.isinf(d):

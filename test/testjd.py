@@ -334,5 +334,24 @@ class TestModule(unittest.TestCase):
         )
 
 
+    def test_nonfinite_in_binary(self):
+        # JSON needs NaN/Inf as "_NaN_"/"_Inf_" strings; BJData stores them as IEEE 754 values
+        import tempfile, shutil
+
+        self.assertEqual(encode([float("nan"), float("-inf")]), ["_NaN_", "-_Inf_"])
+        raw = encode([1.5, float("inf")], nanstring=False)
+        self.assertTrue(np.isinf(raw[1]))
+        tmp = tempfile.mkdtemp()
+        try:
+            f = os.path.join(tmp, "x.bjd")
+            saveb({"v": [1.0, float("nan"), float("-inf")]}, f)
+            with open(f, "rb") as fid:
+                self.assertNotIn(b"_NaN_", fid.read())
+            back = loadb(f)["v"]
+            self.assertTrue(np.isnan(back[1]) and np.isneginf(back[2]))
+        finally:
+            shutil.rmtree(tmp)
+
+
 if __name__ == "__main__":
     unittest.main()

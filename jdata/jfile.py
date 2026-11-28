@@ -690,6 +690,7 @@ def saveb(data, fname, opt=None, **kwargs):
         opt = {}
     kwargs.setdefault("encode", True)
     kwargs.setdefault("inplace", True)
+    kwargs.setdefault("nanstring", False)  # BJData stores NaN/Inf as IEEE 754 values
     kwargs["base64"] = False
     kwargs.update(opt)
 
