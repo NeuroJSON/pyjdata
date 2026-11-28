@@ -397,6 +397,9 @@ def neuroj(
                 {"method": "POST", "content_type": "application/json", **options},
             )
 
+        else:
+            raise ValueError("find needs a /regex/ or a query for the database or dataset")
+
     elif cmd == "convert":
         # Convert local folders to JSON format
         inputroot = kwargs.get("input")
