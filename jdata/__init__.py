@@ -96,7 +96,7 @@ from .jtypes import *
 # njcli is deliberately not star-imported: its `main` is a console entry point,
 # not part of the library API.
 
-__version__ = "0.9.6"
+__version__ = "0.9.7"
 __all__ = (
     jdata.__all__
     + jfile.__all__
