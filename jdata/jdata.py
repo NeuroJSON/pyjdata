@@ -153,7 +153,7 @@ def _decompress_data(blob, codec, opt=None, offsets=None, rawsize=None):
                 buf[5:13] = b"\xff\xff\xff\xff\xff\xff\xff\xff"
             return lzma.decompress(buf, lzma.FORMAT_ALONE)
     if codec == "lz4":
-        # JData's lz4 is a raw LZ4 block (as zmat, jsonlab and jdi write it); LZ4 frames,
+        # JData's lz4 is a raw LZ4 block (as zmat, jsonlab and jdai write it); LZ4 frames,
         # which older releases of this module wrote, are recognized by their magic number
         if blob[:4] == _LZ4_FRAME_MAGIC:
             import lz4.frame
@@ -230,7 +230,7 @@ def _compress_data(rawbytes, opt, typesize=None, return_offsets=False):
         out = lzma.compress(rawbytes, lzma.FORMAT_ALONE)
         return (out, None) if return_offsets else out
     elif codec == "lz4":
-        # a raw LZ4 block (no frame, no stored size), as zmat, jsonlab and jdi write it
+        # a raw LZ4 block (no frame, no stored size), as zmat, jsonlab and jdai write it
         import lz4.block
 
         out = lz4.block.compress(bytes(rawbytes), store_size=False)
@@ -268,7 +268,7 @@ def auto_chunks(dims, elem_bytes):
     fewer than 2 dimensions or under 2 MiB; else tiles of about 256 KiB (arrays up to 64 MiB)
     or 1 MiB (larger ones). Dimensions shorter than an even share are taken whole and the rest
     shared out among the others, each edge a power of two (nearest by its logarithm). The same
-    shapes as jdi's auto_chunks and jsonlab's jdataencode(..., 'ArrayChunks', 'auto')."""
+    shapes as jdai's auto_chunks and jsonlab's jdataencode(..., 'ArrayChunks', 'auto')."""
     dims = [int(x) for x in dims]
     nd = len(dims)
     es = float(max(1, int(elem_bytes)))
@@ -699,7 +699,7 @@ _SPECIAL = {"_NaN_": float("nan"), "_Inf_": float("inf"), "+_Inf_": float("inf")
 
 def _specials(x):
     """A list of numbers with JData's "_NaN_", "_Inf_" and "-_Inf_" strings as the numbers (as
-    jsonlab and jdi write non-finite values inside _ArrayData_)"""
+    jsonlab and jdai write non-finite values inside _ArrayData_)"""
     if isinstance(x, list):
         return [_specials(v) for v in x]
     if isinstance(x, str):
@@ -1130,7 +1130,7 @@ def jsonfilter(obj):
         if isinstance(obj, np.ndarray):
             if obj.dtype.kind in "fc" and not np.all(np.isfinite(obj)):
                 # JSON has no NaN or Inf: JData's "_NaN_", "_Inf_" and "-_Inf_" strings (as
-                # jsonlab and jdi write them inside _ArrayData_)
+                # jsonlab and jdai write them inside _ArrayData_)
                 return _specials_out(obj.tolist())
             return obj.tolist()
         else:

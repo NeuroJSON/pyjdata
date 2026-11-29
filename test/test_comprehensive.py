@@ -234,7 +234,7 @@ class TestEncodeNumpyArrays(unittest.TestCase):
     def test_bool_array(self):
         arr = np.array([True, False, True], dtype=bool)
         result = encode(arr)
-        # JData's logical type (read back as bool, as jsonlab and jdi write and read it)
+        # JData's logical type (read back as bool, as jsonlab and jdai write and read it)
         self.assertEqual(result["_ArrayType_"], "logical")
         self.assertEqual(decode(result).dtype, np.bool_)
 
@@ -272,7 +272,7 @@ class TestEncodeNumpyArrays(unittest.TestCase):
 
 
 class TestEncodeChunks(unittest.TestCase):
-    """chunks=: 1-D chunks, N-D tiles and "auto" (the tile shapes jdi and jsonlab choose)"""
+    """chunks=: 1-D chunks, N-D tiles and "auto" (the tile shapes jdai and jsonlab choose)"""
 
     def test_auto_chunks_shapes(self):
         ac = jd.auto_chunks

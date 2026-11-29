@@ -176,7 +176,7 @@ import warnings
 ##====================================================================================
 
 jext = {
-    # .jmat/.pmat: JData files with a JSON-Mmap table (jdi); .jmmap/.bmmap: the JSON-Mmap spec's
+    # .jmat/.pmat: JData files with a JSON-Mmap table (jdai); .jmmap/.bmmap: the JSON-Mmap spec's
     "t": [".json", ".jdt", ".jdat", ".jnii", ".jgii", ".jmsh", ".jnirs", ".jbids", ".jmat", ".jmmap"],
     "b": [
         ".ubj",

@@ -1,5 +1,5 @@
 """Conformance with the JData, BJData and JSON-Mmap specifications, and interoperability with
-jsonlab (zmat) and jdi: codecs, the logical type, special values, shuffle, endianness, chunks,
+jsonlab (zmat) and jdai: codecs, the logical type, special values, shuffle, endianness, chunks,
 enumerations, fill values, and files of several roots (JSON-Mmap tables, _DataReplace_)"""
 
 import base64
@@ -46,7 +46,7 @@ class TestCodecs(unittest.TestCase):
         self.assertTrue(np.array_equal(decode(encode(a, compression="zstd", compressarraysize=0)), a))
 
     def test_lzma_with_a_known_size(self):
-        # an .lzma stream that records its size and has no end marker (as jdi writes it)
+        # an .lzma stream that records its size and has no end marker (as jdai writes it)
         z = base64.b64decode(
             "XQAQAACgAAAAAAAAAAAAaH6/CoKtHOZcgYz22Ud7zPmNXX8xbzR4xqKxHkcodUbZLjGoBUNdWVVO8wriEM7hT76HEGwGqUO9/hGu"
         )
