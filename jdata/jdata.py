@@ -84,6 +84,7 @@ _zipper = (
     "blosc2zlib",
     "blosc2zstd",
     "base64",
+    "labelac",
 )
 
 _allownumpy = (
@@ -164,6 +165,10 @@ def _decompress_data(blob, codec, opt=None, offsets=None, rawsize=None):
         if rawsize is None:
             raise ValueError("an lz4 block needs the size of its data (_ArrayZipSize_)")
         return lz4.block.decompress(blob, uncompressed_size=int(rawsize))
+    if codec == "labelac":
+        from .labelac import decode as _labelac_decode
+
+        return _labelac_decode(blob)
     if codec == "zstd":
         try:
             import zstandard
@@ -179,7 +184,7 @@ def _decompress_data(blob, codec, opt=None, offsets=None, rawsize=None):
     return blob
 
 
-def _compress_data(rawbytes, opt, typesize=None, return_offsets=False):
+def _compress_data(rawbytes, opt, typesize=None, return_offsets=False, dims=None):
     """Compress raw bytes using the codec specified in opt['compression'].
 
     ``opt['nthread']`` above 1 selects a multi-threaded implementation where one
@@ -228,6 +233,15 @@ def _compress_data(rawbytes, opt, typesize=None, return_offsets=False):
         return (result, None) if return_offsets else result
     elif codec == "lzma":
         out = lzma.compress(rawbytes, lzma.FORMAT_ALONE)
+        return (out, None) if return_offsets else out
+    elif codec == "labelac":
+        # label arrays: neighbour contexts along the two fastest dimensions (dims, row-major)
+        from .labelac import encode as _labelac_encode
+
+        es = int(typesize or 1)
+        nx = int(dims[-1]) if dims else len(rawbytes) // es
+        ny = int(dims[-2]) if dims and len(dims) > 1 else 1
+        out = _labelac_encode(rawbytes, es, nx, ny)
         return (out, None) if return_offsets else out
     elif codec == "lz4":
         # a raw LZ4 block (no frame, no stored size), as zmat, jsonlab and jdai write it
@@ -344,7 +358,9 @@ def _encode_chunks(data, shape, cs, width, opt, typesize):
         raw = np.ascontiguousarray(t).tobytes()
         if width > 1:
             raw = _shuffle(raw, width)
-        z = _compress_data(raw, one, typesize=typesize)
+        # (labelac: the tile's own shape; a flat chunk or planes of a complex array as rows)
+        tdims = list(t.shape[1:]) if (planes == 1 and len(cs) > 1) else None
+        z = _compress_data(raw, one, typesize=typesize, dims=tdims)
         return base64.b64encode(z) if b64 else z
 
     return _tile_map(pack, list(tiles), opt.get("nthread"))
@@ -388,7 +404,8 @@ def encode(d, opt=None, **kwargs):
             merged into kwargs. Prefer passing options as keyword arguments directly.
         **kwargs: Encoding options including:
             compression (str): Compression codec for numpy arrays. One of 'zlib',
-                'gzip', 'lzma', 'lz4', 'base64', or blosc2 variants. Default 'zlib'.
+                'gzip', 'lzma', 'lz4', 'base64', blosc2 variants, or 'labelac' (label arrays:
+                segmentations, masks; experimental). Default 'zlib'.
             compressarraysize (int): Minimum array size (in elements) to trigger
                 compression. Default 200.
             base64 (bool): If True, base64-encode compressed data for text JSON.
@@ -590,6 +607,8 @@ def encode(d, opt=None, **kwargs):
                 if width is True or width == -1:
                     width = newobj["_ArrayData_"].dtype.itemsize
                 width = int(width)
+                if opt["compression"] == "labelac":
+                    width = 0  # (labels: no byte shuffle)
                 cs = _chunk_shape(opt.get("chunks"), d)
                 if cs:
                     # chunks (_ArrayChunks_), each shuffled and compressed on its own
@@ -609,6 +628,7 @@ def encode(d, opt=None, **kwargs):
                     opt,
                     typesize=d.dtype.itemsize,
                     return_offsets=True,
+                    dims=None if "_ArrayIsComplex_" in newobj else list(d.shape),
                 )
                 if zipoffsets and len(zipoffsets) > 2:
                     newobj["_ArrayZipOffsets_"] = zipoffsets
