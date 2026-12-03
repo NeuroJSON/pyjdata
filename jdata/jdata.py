@@ -85,6 +85,7 @@ _zipper = (
     "blosc2zstd",
     "base64",
     "labelac",
+    "slabelac",
 )
 
 _allownumpy = (
@@ -169,6 +170,10 @@ def _decompress_data(blob, codec, opt=None, offsets=None, rawsize=None):
         from .labelac import decode as _labelac_decode
 
         return _labelac_decode(blob)
+    if codec == "slabelac":
+        from .slabelac import decode as _slabelac_decode
+
+        return _slabelac_decode(blob)
     if codec == "zstd":
         try:
             import zstandard
@@ -234,9 +239,12 @@ def _compress_data(rawbytes, opt, typesize=None, return_offsets=False, dims=None
     elif codec == "lzma":
         out = lzma.compress(rawbytes, lzma.FORMAT_ALONE)
         return (out, None) if return_offsets else out
-    elif codec == "labelac":
+    elif codec in ("labelac", "slabelac"):
         # label arrays: neighbour contexts along the two fastest dimensions (dims, row-major)
-        from .labelac import encode as _labelac_encode
+        if codec == "labelac":
+            from .labelac import encode as _labelac_encode
+        else:
+            from .slabelac import encode as _labelac_encode
 
         es = int(typesize or 1)
         nx = int(dims[-1]) if dims else len(rawbytes) // es
@@ -404,8 +412,9 @@ def encode(d, opt=None, **kwargs):
             merged into kwargs. Prefer passing options as keyword arguments directly.
         **kwargs: Encoding options including:
             compression (str): Compression codec for numpy arrays. One of 'zlib',
-                'gzip', 'lzma', 'lz4', 'base64', blosc2 variants, or 'labelac' (label arrays:
-                segmentations, masks; experimental). Default 'zlib'.
+                'gzip', 'lzma', 'lz4', 'base64', blosc2 variants, 'labelac' (label arrays:
+                segmentations, masks; experimental) or 'slabelac' (labelac for sparse labels,
+                faster to decode). Default 'zlib'.
             compressarraysize (int): Minimum array size (in elements) to trigger
                 compression. Default 200.
             base64 (bool): If True, base64-encode compressed data for text JSON.
@@ -607,7 +616,7 @@ def encode(d, opt=None, **kwargs):
                 if width is True or width == -1:
                     width = newobj["_ArrayData_"].dtype.itemsize
                 width = int(width)
-                if opt["compression"] == "labelac":
+                if opt["compression"] in ("labelac", "slabelac"):
                     width = 0  # (labels: no byte shuffle)
                 cs = _chunk_shape(opt.get("chunks"), d)
                 if cs:

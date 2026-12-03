@@ -13,7 +13,8 @@ lanes, not over elements). The format is jdai's (src/labelac.cpp), byte for byte
     z = labelac.compress(a)                      # an integer numpy array (its shape gives nx, ny)
     a = labelac.decompress(z, dtype, shape)
 
-JData: ``_ArrayZipType_: "labelac"`` (``jdata.encode(..., compression="labelac")``).
+JData: ``_ArrayZipType_: "labelac"`` (``jdata.encode(..., compression="labelac")``). Version-2
+streams (slabelac, :mod:`jdata.slabelac`) are decoded too.
 """
 
 import numpy as np
@@ -186,6 +187,10 @@ def encode(data, es, nx, ny=1):
 def decode(stream):
     """the bytes a labelac stream holds"""
     b = bytes(stream)
+    if b and b[0] == 2:  # (version 2: slabelac)
+        from .slabelac import decode as _slabelac_decode
+
+        return _slabelac_decode(b)
     if not b or b[0] != 1:
         raise ValueError("labelac: not a version-1 stream")
     at = 1
