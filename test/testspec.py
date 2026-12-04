@@ -191,5 +191,54 @@ class TestRoots(unittest.TestCase):
             self.assertEqual(jd.loadbs(b"[[SU\x0bMmapVersionSU\x030.5]]{U\x01aU\x07}"), {"a": 7})
 
 
+
+class TestSpecGaps(unittest.TestCase):
+    """_ArrayShape_ matrices, _MapData_, _ByteStream_, "+_Inf_", the base64 and identity codecs"""
+
+    def test_shapes(self):
+        cases = [
+            ("diag", [1, 2, 3], [3, 3], [[1, 0, 0], [0, 2, 0], [0, 0, 3]]),
+            ("upper", [1, 2, 3, 4, 5], [2, 3], [[1, 2, 3], [0, 4, 5]]),
+            ("lower", [1, 2, 3, 4, 5], [3, 2], [[1, 0], [2, 3], [4, 5]]),
+            ("uppersymm", [1, 2, 3, 4, 5, 6], [3, 3], [[1, 2, 3], [2, 4, 5], [3, 5, 6]]),
+            ("lowersymm", [1, 2, 3, 4, 5, 6], [3, 3], [[1, 2, 4], [2, 3, 5], [4, 5, 6]]),
+            ("toeplitz", [[1, 2, 3], [1, 4, 5]], [3, 3], [[1, 2, 3], [4, 1, 2], [5, 4, 1]]),
+            ("circulant", [1, 2, 3], [3, 3], [[1, 2, 3], [3, 1, 2], [2, 3, 1]]),
+            ("hankel", [[1, 2, 3], [3, 4, 5]], [3, 3], [[1, 2, 3], [2, 3, 4], [3, 4, 5]]),
+            ("identity", 3, [2, 2], [[3, 0], [0, 3]]),
+        ]
+        for name, data, size, want in cases:
+            got = decode({"_ArrayType_": "double", "_ArraySize_": size, "_ArrayShape_": name, "_ArrayData_": data})
+            self.assertEqual(got.tolist(), want, name)
+        got = decode({"_ArrayType_": "double", "_ArraySize_": [2, 2], "_ArrayShape_": "zero"})
+        self.assertEqual(got.tolist(), [[0, 0], [0, 0]])
+
+    def test_band_of_the_specification(self):
+        # LAPACK's storage: one diagonal per row, each element in its own column
+        d = {"_ArrayType_": "double", "_ArraySize_": [6, 6], "_ArrayShape_": ["band", 2, 1],
+             "_ArrayData_": [[0, 0, 13, 24, 35, 46], [0, 12, 23, 34, 45, 56], [11, 22, 33, 44, 55, 66], [21, 32, 43, 54, 65, 0]]}
+        i, j = np.mgrid[1:7, 1:7]
+        want = (10 * i + j) * (((j - i) <= 2) & ((i - j) <= 1))
+        self.assertEqual(decode(d).tolist(), want.tolist())
+
+    def test_map_bytestream_inf(self):
+        self.assertEqual(decode({"_MapData_": [["k1", 1], [2, "v2"]]}), {"k1": 1, 2: "v2"})
+        self.assertEqual(decode({"_ByteStream_": "AAH/"}), b"\x00\x01\xff")
+        self.assertEqual(decode({"_ByteStream_": np.array([0, 1, 255], np.uint8)}), b"\x00\x01\xff")
+        self.assertEqual(decode("+_Inf_"), float("inf"))
+
+    def test_base64_and_identity_codecs(self):
+        a = np.array([1.0, 2.0])
+        for codec in ("base64", "identity"):
+            enc = encode(a, compression=codec, compressarraysize=0, base64=True)
+            self.assertEqual(decode(enc, base64=True).tolist(), [1.0, 2.0], codec)
+        enc = encode(a, compression="base64", compressarraysize=0, base64=True)
+        twice = enc["_ArrayZipData_"]
+        twice = twice.decode() if isinstance(twice, bytes) else twice
+        self.assertEqual(twice, "AAAAAAAA8D8AAAAAAAAAQA==")   # the codec's text, as the string in JSON
+        d = dict(enc, _ArrayZipData_="QUFBQUFBQUE4RDhBQUFBQUFBQUFRQT09")   # Base64 twice (earlier jdai)
+        self.assertEqual(decode(d, base64=True).tolist(), [1.0, 2.0])
+
+
 if __name__ == "__main__":
     unittest.main()

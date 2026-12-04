@@ -191,10 +191,12 @@ class TestJDataCodecs(unittest.TestCase):
 
     def test_misc_codecs(self):
         raw = b"0123456789" * 30
-        self.assertEqual(jdm._compress_data(raw, {"compression": "base64"}), raw)
+        # "base64" is a codec like the others (its output: the Base64 text); "identity" copies
+        self.assertEqual(jdm._compress_data(raw, {"compression": "base64"}), base64.b64encode(raw))
         self.assertEqual(
-            jdm._compress_data(raw, {"compression": "base64"}, return_offsets=True), (raw, None)
+            jdm._compress_data(raw, {"compression": "base64"}, return_offsets=True), (base64.b64encode(raw), None)
         )
+        self.assertEqual(jdm._compress_data(raw, {"compression": "identity"}), raw)
         self.assertEqual(jdm._compress_data(raw, {"compression": "none"}), raw)
         self.assertEqual(
             jdm._compress_data(raw, {"compression": "none"}, return_offsets=True), (raw, None)
@@ -338,7 +340,15 @@ class TestJDataDecodeEdges(unittest.TestCase):
     def test_payload_forms(self):
         self.assertEqual(jdm._payload(np.array([1, 2], dtype=np.uint8), {}, "zlib"), b"\x01\x02")
         self.assertEqual(jdm._payload([1, 258], {}, "zlib"), b"\x01\x02")
-        self.assertEqual(jdm._payload("aGk=", {}, "base64"), b"hi")
+        # in JSON (base64=True) a payload is Base64 text, decoded here, unless the codec's output
+        # is text ("base64": the codec decodes it)
+        self.assertEqual(jdm._payload("aGk=", {"base64": True}, "zlib"), b"hi")
+        self.assertEqual(jdm._payload("aGk=", {"base64": True}, "base64"), b"aGk=")
+        # the "base64" codec in JSON: Base64 once; a payload encoded twice (earlier jdai) too
+        d = {"_ArrayZipType_": "base64"}
+        self.assertEqual(jdm._inflate("YUdrPQ==", d, {"base64": True}, 2), b"hi")
+        self.assertEqual(jdm._inflate("aGk=", d, {"base64": True}, 2), b"hi")
+        self.assertEqual(jdm._inflate("aGk=", {"_ArrayZipType_": "identity"}, {"base64": True}, 2), b"hi")
 
     def test_shuffle(self):
         self.assertEqual(jdm._unshuffle(b"abc", 2), b"abc")

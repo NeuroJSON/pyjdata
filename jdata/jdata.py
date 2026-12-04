@@ -84,6 +84,7 @@ _zipper = (
     "blosc2zlib",
     "blosc2zstd",
     "base64",
+    "identity",
     "labelac",
     "slabelac",
 )
@@ -280,8 +281,11 @@ def _compress_data(rawbytes, opt, typesize=None, return_offsets=False, dims=None
         out = blosc2.compress2(rawbytes, codec=BLOSC2CODEC[codec], **kwargs)
         return (out, None) if return_offsets else out
     elif codec == "base64":
-        return (rawbytes, None) if return_offsets else rawbytes
-    return (rawbytes, None) if return_offsets else rawbytes
+        # a codec like the others: its output is the Base64 text of the bytes (in JSON, the
+        # payload is then Base64-encoded once more, as every payload is)
+        out = base64.b64encode(bytes(rawbytes))
+        return (out, None) if return_offsets else out
+    return (rawbytes, None) if return_offsets else rawbytes   # "identity": the bytes as they are
 
 
 def auto_chunks(dims, elem_bytes):
@@ -358,7 +362,8 @@ def _encode_chunks(data, shape, cs, width, opt, typesize):
             full[(slice(None),) + tuple(slice(i * c, min((i + 1) * c, f)) for i, c, f in zip(idx, cs, shape))]
             for idx in np.ndindex(*count)
         )
-    b64 = (("base64" in opt) and opt["base64"]) or opt["compression"] == "base64"
+    # (JSON: the Base64 of each payload, unless the codec's output is text already: "base64")
+    b64 = ("base64" in opt) and opt["base64"] and opt["compression"] != "base64"
     # each tile on one thread: zlibmt's bytes do not depend on its thread count
     one = dict(opt, nthread=1) if opt.get("nthread") is not None else opt
 
@@ -572,7 +577,7 @@ def encode(d, opt=None, **kwargs):
                 )
                 if zipoffsets and len(zipoffsets) > 2:
                     newobj["_ArrayZipOffsets_"] = zipoffsets
-                if (("base64" in opt) and (opt["base64"])) or opt["compression"] == "base64":
+                if ("base64" in opt) and opt["base64"] and opt["compression"] != "base64":
                     newobj["_ArrayZipData_"] = base64.b64encode(newobj["_ArrayZipData_"])
                 newobj.pop("_ArrayData_")
         return newobj
@@ -647,7 +652,7 @@ def encode(d, opt=None, **kwargs):
                     % opt["compression"]
                 )
                 newobj["_ArrayZipData_"] = newobj["_ArrayData_"].data
-            if (("base64" in opt) and (opt["base64"])) or opt["compression"] == "base64":
+            if ("base64" in opt) and opt["base64"] and opt["compression"] != "base64":
                 newobj["_ArrayZipData_"] = base64.b64encode(newobj["_ArrayZipData_"])
             newobj.pop("_ArrayData_")
         return newobj
@@ -740,7 +745,8 @@ def _payload(z, opt, zipt):
     """A compressed payload as bytes: base64 text (JSON), bytes, or a uint8 array (BJData)"""
     if isinstance(z, str):
         z = z.encode("ascii")
-    if (("base64" in opt) and opt["base64"]) or zipt == "base64":
+    # (JSON: the Base64 of the payload, unless the codec's output is text: "base64" decodes it)
+    if ("base64" in opt) and opt["base64"] and zipt != "base64":
         if isinstance(z, (bytes, bytearray)):
             z = base64.b64decode(z)
     if isinstance(z, np.ndarray):
@@ -779,7 +785,18 @@ def _inflate(z, d, opt, nbytes):
     if zipt not in _zipper:
         raise Exception("JData", "compression method {} is not supported".format(zipt))
     raw = _payload(z, opt, zipt)
-    if zipt != "base64":
+    if zipt == "base64":
+        # the codec's Base64 text; one Base64-encoded a second time (earlier jdai) decodes to
+        # text again, not to the array's size
+        raw = base64.b64decode(bytes(raw))
+        if nbytes is not None and len(raw) != nbytes:
+            try:
+                again = base64.b64decode(bytes(raw), validate=True)
+            except Exception:
+                again = None
+            if again is not None and len(again) == nbytes:
+                raw = again
+    elif zipt != "identity":
         raw = _decompress_data(raw, zipt, opt, d.get("_ArrayZipOffsets_"), rawsize=nbytes)
     return _unshuffle(bytes(raw), _shuffle_width(d))
 
@@ -862,12 +879,129 @@ def _preprocessed(d, opt, dtype, zipsize, size, dense, planes):
     return pre
 
 
+def _shape_args(shape):
+    """_ArrayShape_ as (name, [params]): "upper", or ["band", 2, 1]"""
+    if isinstance(shape, (list, tuple)):
+        if not shape:
+            return "", []
+        return str(shape[0]).lower(), [int(v) for v in shape[1:]]
+    return str(shape).lower(), []
+
+
+def _band_matrix(rows, m, n, kd, dtype):
+    """A band matrix from its storage (LAPACK's, as the specification has it): one row per
+    diagonal, row r holding diagonal kd[r] (column - row), each element in its own column"""
+    a = np.zeros((m, n), dtype)
+    w = rows.shape[1]
+    for r, k in enumerate(kd):
+        j = np.arange(max(0, k), min(n, m + k, w))
+        a[j - k, j] = rows[r, j]
+    return a
+
+
+def _unshape_plane(name, params, data, m, n, dtype, herm):
+    """One real plane of a shaped 2-D matrix (_ArrayShape_), m x n, from its pre-processed data"""
+    flat = np.asarray(data).ravel()
+    conj = np.conj if herm else (lambda x: x)
+    if name == "zero":
+        return np.zeros((m, n), dtype)
+    if name == "identity":
+        return (flat[0] if flat.size else 1) * np.eye(m, n, dtype=dtype)
+    if name == "diag":
+        a = np.zeros((m, n), dtype)
+        k = min(m, n, flat.size)
+        a[np.arange(k), np.arange(k)] = flat[:k]
+        return a
+    if name in ("upper", "uppersymm", "upperherm", "lower", "lowersymm", "lowerherm"):
+        # the entries of the triangle, in row-major order (a non-square matrix too)
+        mask = np.triu(np.ones((m, n), bool)) if name.startswith("upper") else np.tril(np.ones((m, n), bool))
+        a = np.zeros((m, n), dtype)
+        a[mask] = flat[: int(mask.sum())]
+        if name.endswith(("symm", "herm")):
+            off = np.triu(a, 1) if name.startswith("upper") else np.tril(a, -1)
+            a = a + conj(off).T
+        return a
+    if name.endswith("band"):
+        if name == "band":
+            up = params[0] if params else None
+            lo = params[1] if len(params) > 1 else up
+            nrows = None if up is None else up + lo + 1
+        else:
+            nrows = params[0] + 1 if params else None
+        rows = np.asarray(data)
+        if rows.ndim != 2 or (nrows is not None and rows.shape[0] != nrows):
+            rows = flat.reshape(nrows if nrows else 1, -1)
+        nrows = rows.shape[0]
+        if name == "band":
+            if up is None:
+                up = lo = (nrows - 1) // 2
+            kd = list(range(up, -lo - 1, -1))
+        elif name.startswith("upper"):
+            kd = list(range(nrows - 1, -1, -1))
+        else:
+            kd = list(range(0, -nrows, -1))
+        a = _band_matrix(rows, m, n, kd, dtype)
+        if name in ("uppersymmband", "upperhermband"):
+            a = a + conj(np.triu(a, 1)).T
+        elif name in ("lowersymmband", "lowerhermband"):
+            a = a + conj(np.tril(a, -1)).T
+        return a
+    if name == "toeplitz":
+        # the first row, then the first column (padded at the rear)
+        rows = np.asarray(data).reshape(2, -1)
+        r, c = rows[0], rows[1]
+        a = np.zeros((m, n), dtype)
+        for i in range(m):
+            for j in range(n):
+                k = j - i
+                if k >= 0 and k < r.size:
+                    a[i, j] = r[k]
+                elif k < 0 and -k < c.size:
+                    a[i, j] = c[-k]
+        return a
+    if name == "circulant":
+        c = flat[:n]
+        idx = (np.arange(n)[None, :] - np.arange(m)[:, None]) % n
+        return c[idx].astype(dtype)
+    if name == "hankel":
+        # the first row, then the last column; the two share the corner element
+        rows = np.asarray(data).reshape(2, -1)
+        h = np.concatenate([rows[0][:n], rows[1][1:m]])
+        idx = np.arange(m)[:, None] + np.arange(n)[None, :]
+        return h[idx].astype(dtype)
+    raise ValueError("_ArrayShape_ {} is not supported".format(name))
+
+
+def _unshape(d, pre, size, dtype, cpx):
+    """A shaped annotated matrix (_ArrayShape_ other than "range") as a dense numpy array"""
+    name, params = _shape_args(d["_ArrayShape_"])
+    if len(size) != 2:
+        raise ValueError("_ArrayShape_ {} needs a 2-D _ArraySize_".format(name))
+    m, n = int(size[0]), int(size[1])
+    if cpx:
+        planes = np.asarray(pre)
+        if planes.ndim < 2 or planes.shape[0] != 2:
+            planes = planes.reshape(2, -1)  # (the real parts, then the imaginary parts)
+        herm = "herm" in name
+        re = _unshape_plane(name.replace("herm", "symm"), params, planes[0], m, n, dtype, False)
+        im = _unshape_plane(name.replace("herm", "symm"), params, planes[1], m, n, dtype, False)
+        if herm:
+            # (the mirrored imaginary parts change sign)
+            if name.startswith("upper"):
+                im = np.triu(im) - np.triu(im, 1).T
+            else:
+                im = np.tril(im) - np.tril(im, -1).T
+        return re + 1j * im
+    return _unshape_plane(name, params, pre, m, n, dtype, False)
+
+
 def _decode_dense(d, opt):
     """A dense annotated array (_ArrayData_ or _ArrayZipData_) as a numpy array (or a scalar
     when _ArraySize_ is the number 1)"""
     jdt = str(d["_ArrayType_"])
     dtype = _np_dtype(jdt)
     asize = d.get("_ArraySize_")
+    shapename = _shape_args(d["_ArrayShape_"])[0] if "_ArrayShape_" in d else ""
     if d.get("_ArrayShape_") == "range" and "_ArrayData_" in d and len(_dims(asize) or []) == 1:
         # a 1-D range: [start, end], both included
         ends = np.asarray(_specials(d["_ArrayData_"]), dtype=np.float64).ravel()
@@ -890,8 +1024,15 @@ def _decode_dense(d, opt):
             zs = _dims(d["_ArrayZipSize_"])
             if int(np.prod(zs)) == pre.size:
                 pre = pre.reshape(zs)
+    elif shapename == "zero":
+        pre = None                          # (a "zero" shape needs only _ArraySize_)
     else:
         raise Exception("JData", "one and only one of _ArrayData_ or _ArrayZipData_ is required")
+    if shapename and shapename != "range":
+        newobj = _unshape(d, pre, size, dtype, cpx)
+        if jdt == "logical":
+            newobj = newobj.astype(np.bool_)
+        return newobj
     newobj = pre
     if cpx:
         pre = pre.reshape(2, -1)
@@ -976,6 +1117,8 @@ def decode(d, opt=None, **kwargs):
             return float("inf")
         elif d == "-_Inf_":
             return float("-inf")
+        elif d == "+_Inf_":
+            return float("inf")
         return d
     elif isinstance(d, list) or isinstance(d, set):
         return decodelist(d, **opt)
@@ -1041,6 +1184,10 @@ def _decode_dict(d, opt):
                 units=[units] * np.ndim(out) if isinstance(units, str) else units,
             )
         return out
+    elif "_MapData_" in d:
+        return _decode_map(d, opt)
+    elif "_ByteStream_" in d:
+        return _decode_bytestream(d["_ByteStream_"], opt)
     elif "_TableData_" in d or "_TableRecords_" in d:
         return _decode_table(d, opt)
     elif "_EnumKey_" in d and "_EnumValue_" in d and opt.get("enum", True):
@@ -1073,6 +1220,50 @@ def _decode_dict(d, opt):
                         "_DataLink_ contains invalid URL",
                     )
     return decodedict(d, **opt)
+
+
+def _hashable(k):
+    """A decoded _MapData_ key as a dict key: lists and arrays as tuples, numpy scalars as numbers"""
+    if isinstance(k, np.ndarray):
+        return tuple(_hashable(x) for x in k.tolist()) if k.ndim else k.item()
+    if isinstance(k, list):
+        return tuple(_hashable(x) for x in k)
+    if isinstance(k, np.generic):
+        return k.item()
+    if isinstance(k, float) and k.is_integer():
+        return int(k)
+    return k
+
+
+def _decode_map(d, opt):
+    """_MapData_ ([[key, value], ...], keys of any type) as a dict"""
+    pairs = d["_MapData_"]
+    if pairs is None:
+        return {}
+    if isinstance(pairs, np.ndarray):
+        pairs = pairs.tolist()
+    out = OrderedDict()
+    for p in pairs:
+        if isinstance(p, np.ndarray):
+            p = p.tolist()
+        if not isinstance(p, (list, tuple)) or len(p) != 2:
+            raise ValueError("_MapData_ must be a list of [key, value] pairs")
+        out[_hashable(decode(p[0], **opt))] = decode(p[1], **opt)
+    return dict(out)
+
+
+def _decode_bytestream(z, opt):
+    """_ByteStream_ as bytes: Base64 text (JSON); a byte array ([$B, or [$U), or the bytes of an
+    H value (earlier JData drafts) in BJData"""
+    if isinstance(z, str):
+        return base64.b64decode(z)
+    if isinstance(z, (bytes, bytearray)):
+        return bytes(z)
+    if isinstance(z, np.ndarray):
+        return z.astype(np.uint8).tobytes()
+    if isinstance(z, (list, tuple)):
+        return bytes(bytearray(int(v) & 0xFF for v in z))
+    return z
 
 
 def _decode_table(d, opt):
