@@ -240,5 +240,37 @@ class TestSpecGaps(unittest.TestCase):
         self.assertEqual(decode(d, base64=True).tolist(), [1.0, 2.0])
 
 
+class TestSeveralCodecs(unittest.TestCase):
+    """_ArrayZipType_ as a list: applied from the last to the first, decoded the other way; in
+    JSON a last-applied base64 codec's text is the string (Base64 once)"""
+
+    def test_round_trips(self):
+        a = np.arange(24, dtype=np.float64).reshape(2, 3, 4)
+        lab = (np.arange(24) % 3).astype(np.uint8).reshape(2, 3, 4)
+        for c in (["base64", "zlib"], ["zlib", "base64"], ["zlib", "labelac"], ["lzma", "zlib"], ["base64", "lz4"]):
+            for b64 in (True, False):
+                try:
+                    enc = encode({"a": a, "lab": lab}, compression=c, compressarraysize=0, base64=b64)
+                except ImportError:
+                    continue
+                self.assertEqual(enc["a"]["_ArrayZipType_"], c)
+                dec = decode(enc, base64=b64)
+                self.assertTrue(np.array_equal(dec["a"], a) and np.array_equal(dec["lab"], lab), c)
+        enc = encode(np.array([1.0, 2.0]), compression=["base64", "zlib"], compressarraysize=0, base64=True)
+        z = enc["_ArrayZipData_"]
+        self.assertTrue((z.decode() if isinstance(z, bytes) else z).startswith("eJ"))   # zlib's header
+        with self.assertRaises(ValueError):
+            encode(lab, compression=["labelac", "zlib"], compressarraysize=0)
+
+    def test_lzip_and_lz4hc(self):
+        a = np.arange(300, dtype=np.float64)
+        for c in ("lzip", "lz4hc"):
+            try:
+                enc = encode(a, compression=c, compressarraysize=0, base64=True)
+            except ImportError:
+                continue
+            self.assertEqual(decode(enc, base64=True).tolist(), a.tolist(), c)
+
+
 if __name__ == "__main__":
     unittest.main()

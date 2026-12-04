@@ -32,6 +32,7 @@ __all__ = [
 import numpy as np
 import copy
 import math
+import struct
 import zlib
 import base64
 import os
@@ -85,6 +86,8 @@ _zipper = (
     "blosc2zstd",
     "base64",
     "identity",
+    "lzip",
+    "lz4hc",
     "labelac",
     "slabelac",
 )
@@ -111,6 +114,54 @@ DEFAULT_DECODE_THREADS = min(4, os.cpu_count() or 1)
 
 
 _LZ4_FRAME_MAGIC = b"\x04\x22\x4d\x18"
+
+
+def _lzip_dict_size(b):
+    """The dictionary size coded in an lzip header byte"""
+    base = 1 << (b & 0x1F)
+    return base - (base >> 4) * (b >> 5)
+
+
+def _lzip_compress(raw, level=6):
+    """An lzip member (as zmat and jdai write it): "LZIP", version 1, the dictionary size, a
+    raw LZMA1 stream (lc 3, lp 0, pb 2, with an end marker), then the CRC32 of the data, its
+    size and the member's size"""
+    nbits = max(12, min(29, (max(len(raw), 1) - 1).bit_length())) if level < 9 else 25
+    nbits = max(12, min(nbits, 18 + 2 * min(max(level, 0), 5)))   # (as lzip: a level's dictionary)
+    dsize = 1 << nbits
+    flt = [{"id": lzma.FILTER_LZMA1, "dict_size": dsize, "lc": 3, "lp": 0, "pb": 2,
+            "preset": min(max(level, 0), 9)}]
+    body = lzma.compress(raw, format=lzma.FORMAT_RAW, filters=flt)
+    head = b"LZIP\x01" + bytes([nbits])
+    total = len(head) + len(body) + 20
+    return head + body + struct.pack("<IQQ", zlib.crc32(raw) & 0xFFFFFFFF, len(raw), total)
+
+
+def _lzip_decompress(blob):
+    """The data of one or more lzip members"""
+    out = bytearray()
+    at = 0
+    while at + 18 <= len(blob):
+        if blob[at:at + 4] != b"LZIP":
+            if out:
+                break                       # (trailing data after a member)
+            raise ValueError("lzip: not an lzip stream")
+        # version 1: CRC32, data size and member size after the stream; version 0 (zmat's
+        # lzlib) leaves out the member size
+        tail = 20 if blob[at + 4] >= 1 else 12
+        dsize = _lzip_dict_size(blob[at + 5])
+        flt = [{"id": lzma.FILTER_LZMA1, "dict_size": max(dsize, 4096), "lc": 3, "lp": 0, "pb": 2}]
+        dec = lzma.LZMADecompressor(format=lzma.FORMAT_RAW, filters=flt)
+        data = dec.decompress(blob[at + 6:])
+        if not dec.eof:
+            raise ValueError("lzip: a truncated member")
+        end = len(blob) - len(dec.unused_data)
+        crc, size = struct.unpack("<IQ", blob[end:end + 12])
+        if size != len(data) or (zlib.crc32(data) & 0xFFFFFFFF) != crc:
+            raise ValueError("lzip: a damaged member")
+        out += data
+        at = end + tail
+    return bytes(out)
 
 
 def _decompress_data(blob, codec, opt=None, offsets=None, rawsize=None):
@@ -155,7 +206,10 @@ def _decompress_data(blob, codec, opt=None, offsets=None, rawsize=None):
             if len(buf) > 13:
                 buf[5:13] = b"\xff\xff\xff\xff\xff\xff\xff\xff"
             return lzma.decompress(buf, lzma.FORMAT_ALONE)
-    if codec == "lz4":
+    if codec == "lzip":
+        return _lzip_decompress(blob)
+    if codec in ("lz4", "lz4hc"):
+        # (lz4hc: the same block format, written with more effort)
         # JData's lz4 is a raw LZ4 block (as zmat, jsonlab and jdai write it); LZ4 frames,
         # which older releases of this module wrote, are recognized by their magic number
         if blob[:4] == _LZ4_FRAME_MAGIC:
@@ -165,7 +219,16 @@ def _decompress_data(blob, codec, opt=None, offsets=None, rawsize=None):
         import lz4.block
 
         if rawsize is None:
-            raise ValueError("an lz4 block needs the size of its data (_ArrayZipSize_)")
+            # (a step inside several codecs: its size is not recorded; a buffer that grows, up
+            # to LZ4's largest ratio, 255)
+            size = max(64, 4 * len(blob))
+            while True:
+                try:
+                    return lz4.block.decompress(blob, uncompressed_size=size)
+                except lz4.block.LZ4BlockError:
+                    if size >= 255 * len(blob) + 64:
+                        raise
+                    size = min(2 * size, 255 * len(blob) + 64)
         return lz4.block.decompress(blob, uncompressed_size=int(rawsize))
     if codec == "labelac":
         from .labelac import decode as _labelac_decode
@@ -190,6 +253,44 @@ def _decompress_data(blob, codec, opt=None, offsets=None, rawsize=None):
     return blob
 
 
+_NOIMPORT_ZIP = frozenset(("zlib", "gzip", "base64", "identity", "labelac", "slabelac"))
+
+
+def _codecs(c):
+    """The compression option or _ArrayZipType_ as a list of codec names: one name, or several
+    (applied from the last in the list to the first, decoded from the first to the last)"""
+    if type(c) is str:
+        return [c.lower()]
+    if isinstance(c, np.ndarray):
+        c = c.tolist()
+    if isinstance(c, (list, tuple)):
+        return [str(x).lower() for x in c]
+    return [str(c).lower()]
+
+
+def _known_codecs(c):
+    """Whether every codec of a compression option is one jdata can apply"""
+    if type(c) is str:
+        return c.lower() in _zipper
+    return all(x in _zipper for x in _codecs(c))
+
+
+def _zip_type(c):
+    """_ArrayZipType_ for a compression option: the name, or the list of several"""
+    if type(c) is str:
+        return c.lower()
+    names = _codecs(c)
+    return names[0] if len(names) == 1 else names
+
+
+def _text_codec_last(c):
+    """Whether the codec applied last (the first listed) gives text: "base64", whose text JSON
+    stores as the string (no Base64 of its own)"""
+    if type(c) is str:
+        return c.lower() == "base64"
+    return _codecs(c)[0] == "base64"
+
+
 def _compress_data(rawbytes, opt, typesize=None, return_offsets=False, dims=None):
     """Compress raw bytes using the codec specified in opt['compression'].
 
@@ -198,7 +299,17 @@ def _compress_data(rawbytes, opt, typesize=None, return_offsets=False, dims=None
     ordinary stream any decompressor reads, and is a pure function of the input
     (independent of the thread count) so it stays reproducible.
     """
-    codec = opt["compression"]
+    names = _codecs(opt["compression"])
+    if len(names) > 1:
+        # several codecs: applied from the last in the list to the first (a label codec, which
+        # takes the shape, only as the first applied)
+        if any(c in ("labelac", "slabelac") or c.startswith("blosc2") for c in names[:-1]):
+            raise ValueError("labelac, slabelac and blosc2 can only be the first codec applied (the last in the list)")
+        out = _compress_data(rawbytes, dict(opt, compression=names[-1]), typesize=typesize, dims=dims)
+        for c in reversed(names[:-1]):
+            out = _compress_data(out, dict(opt, compression=c))
+        return (out, None) if return_offsets else out
+    codec = names[0]
     # An explicit nthread -- even 1 -- selects the block-wise implementation, so
     # that output bytes depend only on the data and not on how many threads the
     # caller had.  Its absence keeps the historical single-stream output, so
@@ -252,11 +363,15 @@ def _compress_data(rawbytes, opt, typesize=None, return_offsets=False, dims=None
         ny = int(dims[-2]) if dims and len(dims) > 1 else 1
         out = _labelac_encode(rawbytes, es, nx, ny)
         return (out, None) if return_offsets else out
-    elif codec == "lz4":
+    elif codec in ("lz4", "lz4hc"):
         # a raw LZ4 block (no frame, no stored size), as zmat, jsonlab and jdai write it
         import lz4.block
 
-        out = lz4.block.compress(bytes(rawbytes), store_size=False)
+        mode = "high_compression" if codec == "lz4hc" else "default"
+        out = lz4.block.compress(bytes(rawbytes), mode=mode, store_size=False)
+        return (out, None) if return_offsets else out
+    elif codec == "lzip":
+        out = _lzip_compress(bytes(rawbytes), int(opt.get("compresslevel") or 6))
         return (out, None) if return_offsets else out
     elif codec == "zstd":
         try:
@@ -285,7 +400,9 @@ def _compress_data(rawbytes, opt, typesize=None, return_offsets=False, dims=None
         # payload is then Base64-encoded once more, as every payload is)
         out = base64.b64encode(bytes(rawbytes))
         return (out, None) if return_offsets else out
-    return (rawbytes, None) if return_offsets else rawbytes   # "identity": the bytes as they are
+    # "identity": the bytes as they are (as bytes: a buffer view would be written as a list)
+    out = bytes(rawbytes)
+    return (out, None) if return_offsets else out
 
 
 def auto_chunks(dims, elem_bytes):
@@ -363,7 +480,7 @@ def _encode_chunks(data, shape, cs, width, opt, typesize):
             for idx in np.ndindex(*count)
         )
     # (JSON: the Base64 of each payload, unless the codec's output is text already: "base64")
-    b64 = ("base64" in opt) and opt["base64"] and opt["compression"] != "base64"
+    b64 = ("base64" in opt) and opt["base64"] and not _text_codec_last(opt["compression"])
     # each tile on one thread: zlibmt's bytes do not depend on its thread count
     one = dict(opt, nthread=1) if opt.get("nthread") is not None else opt
 
@@ -416,10 +533,12 @@ def encode(d, opt=None, **kwargs):
         opt (dict, optional): Legacy options dict. If provided, its contents are
             merged into kwargs. Prefer passing options as keyword arguments directly.
         **kwargs: Encoding options including:
-            compression (str): Compression codec for numpy arrays. One of 'zlib',
-                'gzip', 'lzma', 'lz4', 'base64', blosc2 variants, 'labelac' (label arrays:
-                segmentations, masks; experimental) or 'slabelac' (labelac for sparse labels,
-                faster to decode). Default 'zlib'.
+            compression (str or list): Compression codec for numpy arrays. One of 'zlib',
+                'gzip', 'lzma', 'lzip', 'lz4', 'lz4hc', 'zstd', 'base64', 'identity' (no
+                compression), blosc2 variants, 'labelac' (label arrays: segmentations, masks;
+                experimental) or 'slabelac' (labelac for sparse labels, faster to decode); or a
+                list of them, applied from the last to the first (['base64', 'zlib']: zlib, then
+                Base64). Default 'zlib'.
             compressarraysize (int): Minimum array size (in elements) to trigger
                 compression. Default 200.
             base64 (bool): If True, base64-encode compressed data for text JSON.
@@ -472,8 +591,15 @@ def encode(d, opt=None, **kwargs):
     if not opt.get("compression"):
         opt.pop("compression", None)  # None or "": no compression
 
-    if "compression" in opt:
-        if opt["compression"] == "lzma":
+    _comp = opt.get("compression")
+    if _comp is None:
+        _comp = ()
+    elif type(_comp) is str:            # one codec (the common case); built-in ones need no module
+        _comp = () if _comp in _NOIMPORT_ZIP else (_comp.lower(),)
+    else:
+        _comp = _codecs(_comp)
+    for _codec in _comp:
+        if _codec == "lzma":
             try:
                 try:
                     import lzma
@@ -484,7 +610,7 @@ def encode(d, opt=None, **kwargs):
                     "JData",
                     'you must install "lzma" module to compress with this format',
                 )
-        elif opt["compression"] == "lz4":
+        elif _codec in ("lz4", "lz4hc"):
             try:
                 import lz4.block
             except ImportError:
@@ -492,7 +618,7 @@ def encode(d, opt=None, **kwargs):
                     "JData",
                     'you must install "lz4" module to compress with this format',
                 )
-        elif opt["compression"] == "zstd":
+        elif _codec == "zstd":
             try:
                 import zstandard
             except ImportError:
@@ -500,7 +626,7 @@ def encode(d, opt=None, **kwargs):
                     "JData",
                     'you must install "zstandard" module to compress with this format',
                 )
-        elif opt["compression"].startswith("blosc2"):
+        elif _codec.startswith("blosc2"):
             try:
                 import blosc2
             except ImportError:
@@ -564,20 +690,20 @@ def encode(d, opt=None, **kwargs):
                 (coo.col + 1).astype(np.float64).tolist(),
                 coo.data.astype(np.float64).tolist(),
             ]
-        if "compression" in opt and opt["compression"] in _zipper:
+        if "compression" in opt and _known_codecs(opt["compression"]):
             arraydata = np.array(newobj["_ArrayData_"])
             nrows = arraydata.shape[0]
             nnz = arraydata.shape[1] if arraydata.ndim > 1 else 0
             if nnz >= opt.get("compressarraysize", 300):
                 rawbytes = arraydata.astype(np.float64).tobytes()
-                newobj["_ArrayZipType_"] = opt["compression"]
+                newobj["_ArrayZipType_"] = _zip_type(opt["compression"])
                 newobj["_ArrayZipSize_"] = [nrows, nnz]
                 newobj["_ArrayZipData_"], zipoffsets = _compress_data(
                     rawbytes, opt, return_offsets=True
                 )
                 if zipoffsets and len(zipoffsets) > 2:
                     newobj["_ArrayZipOffsets_"] = zipoffsets
-                if ("base64" in opt) and opt["base64"] and opt["compression"] != "base64":
+                if ("base64" in opt) and opt["base64"] and not _text_codec_last(opt["compression"]):
                     newobj["_ArrayZipData_"] = base64.b64encode(newobj["_ArrayZipData_"])
                 newobj.pop("_ArrayData_")
         return newobj
@@ -600,12 +726,12 @@ def encode(d, opt=None, **kwargs):
             newobj["_ArrayData_"] = d.ravel()
 
         if "compression" in opt and d.size >= opt.get("compressarraysize", 300):
-            if opt["compression"] not in _zipper:
+            if not _known_codecs(opt["compression"]):
                 raise Exception(
                     "JData",
                     "compression method {} is not supported".format(opt["compression"]),
                 )
-            newobj["_ArrayZipType_"] = opt["compression"]
+            newobj["_ArrayZipType_"] = _zip_type(opt["compression"])
             newobj["_ArrayZipSize_"] = [1 + int("_ArrayIsComplex_" in newobj), d.size]
             # one codec dispatch, shared with the sparse path: this branch used
             # to repeat it inline and call zlib.compress directly, which meant
@@ -621,7 +747,7 @@ def encode(d, opt=None, **kwargs):
                 if width is True or width == -1:
                     width = newobj["_ArrayData_"].dtype.itemsize
                 width = int(width)
-                if opt["compression"] in ("labelac", "slabelac"):
+                if _codecs(opt["compression"])[-1] in ("labelac", "slabelac"):
                     width = 0  # (labels: no byte shuffle)
                 cs = _chunk_shape(opt.get("chunks"), d)
                 if cs:
@@ -652,7 +778,7 @@ def encode(d, opt=None, **kwargs):
                     % opt["compression"]
                 )
                 newobj["_ArrayZipData_"] = newobj["_ArrayData_"].data
-            if ("base64" in opt) and opt["base64"] and opt["compression"] != "base64":
+            if ("base64" in opt) and opt["base64"] and not _text_codec_last(opt["compression"]):
                 newobj["_ArrayZipData_"] = base64.b64encode(newobj["_ArrayZipData_"])
             newobj.pop("_ArrayData_")
         return newobj
@@ -782,8 +908,21 @@ def _shuffle_width(d):
 def _inflate(z, d, opt, nbytes):
     """One compressed payload (or chunk) of d, nbytes long once decompressed, unshuffled"""
     zipt = d.get("_ArrayZipType_", "base64")
-    if zipt not in _zipper:
-        raise Exception("JData", "compression method {} is not supported".format(zipt))
+    names = [zipt.lower()] if type(zipt) is str else _codecs(zipt)
+    for c in names:
+        if c not in _zipper:
+            raise Exception("JData", "compression method {} is not supported".format(c))
+    if len(names) > 1:
+        # several codecs: decoded from the first (the last applied) to the last; in JSON, a list
+        # starting with base64 has that codec's text as the string (no Base64 of JSON's own)
+        raw = _payload(z, opt, names[0])
+        for k, c in enumerate(names):
+            if c == "base64":
+                raw = base64.b64decode(bytes(raw))
+            elif c != "identity":
+                raw = _decompress_data(raw, c, opt, None, rawsize=nbytes if k == len(names) - 1 else None)
+        return _unshuffle(bytes(raw), _shuffle_width(d))
+    zipt = names[0]
     raw = _payload(z, opt, zipt)
     if zipt == "base64":
         # the codec's Base64 text; one Base64-encoded a second time (earlier jdai) decodes to

@@ -126,8 +126,8 @@ class TestJDataCodecs(unittest.TestCase):
         raw = b"abcabcabc" * 50
         blk = jdm._compress_data(raw, {"compression": "lz4"})
         self.assertEqual(jdm._decompress_data(blk, "lz4", rawsize=len(raw)), raw)
-        with self.assertRaises(ValueError):
-            jdm._decompress_data(blk, "lz4")
+        # (no size, as a step inside several codecs: decoded into a buffer that grows)
+        self.assertEqual(jdm._decompress_data(blk, "lz4"), raw)
         frame = lz4.frame.compress(raw)
         self.assertEqual(jdm._decompress_data(frame, "lz4"), raw)
 
