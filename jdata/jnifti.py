@@ -15,6 +15,7 @@ __all__ = [
     "jnifticreate",
     "memmapstream",
     "niiheader2jnii",
+    "niiaffine",
     "niiheader",
     "readheadbytes",
     "niicodemap",
@@ -38,7 +39,6 @@ import numpy as np
 import jdata as jd
 from typing import Union
 from collections import defaultdict
-
 
 
 def _hdrint(value):
@@ -152,10 +152,10 @@ def nii2jnii(filename, format="jnii", *varargin, **kwargs):
         ["uint8", 0],  # unknown
         ["uint8", 0],  # binary (1 bit/voxel)
         ["uint8", 1],  # unsigned char (8 bits/voxel)
-        ["uint16", 1],  # signed short (16 bits/voxel)
+        ["int16", 1],  # signed short (16 bits/voxel)
         ["int32", 1],  # signed int (32 bits/voxel)
         ["float32", 1],  # float (32 bits/voxel)
-        ["complex64", 2],  # complex (64 bits/voxel)
+        ["complex64", 1],  # complex (64 bits/voxel): one numpy element
         ["float64", 1],  # double (64 bits/voxel)
         ["uint8", 3],  # RGB triple (24 bits/voxel)
         ["uint8", 0],  # not very useful (?)
@@ -165,7 +165,7 @@ def nii2jnii(filename, format="jnii", *varargin, **kwargs):
         ["int64", 1],  # long long (64 bits)
         ["uint64", 1],  # unsigned long long (64 bits)
         ["uint8", 16],  # long double (128 bits)
-        ["uint8", 16],  # double pair (128 bits)
+        ["complex128", 1],  # double pair (128 bits)
         ["uint8", 32],  # long double pair (256 bits)
         ["uint8", 4],  # 4 byte RGBA (32 bits/voxel)
     ]
@@ -248,6 +248,9 @@ def nii2jnii(filename, format="jnii", *varargin, **kwargs):
     # other tools read wrongly, and reading their files wrongly in turn.
     nii["img"] = nii["img"].reshape(shape, order="F")
 
+    if kwargs.get("applyscale", False):
+        _niiapplyscale(nii)
+
     if len(varargin) > 0 and varargin[0] == "nii":
         return nii
 
@@ -264,8 +267,15 @@ def nii2jnii(filename, format="jnii", *varargin, **kwargs):
             bufpos = _hdrint(nii0["hdr"]["sizeof_hdr"]) + 4
             voxoffset = _hdrint(nii0["hdr"]["vox_offset"])
             while bufpos < voxoffset:
-                size = struct.unpack(("<" if dataendian == "little" else ">") + "I", gzdata[bufpos : bufpos + 4])[0] - 8
-                type = struct.unpack(("<" if dataendian == "little" else ">") + "I", gzdata[bufpos + 4 : bufpos + 8])[0]
+                size = (
+                    struct.unpack(
+                        ("<" if dataendian == "little" else ">") + "I", gzdata[bufpos : bufpos + 4]
+                    )[0]
+                    - 8
+                )
+                type = struct.unpack(
+                    ("<" if dataendian == "little" else ">") + "I", gzdata[bufpos + 4 : bufpos + 8]
+                )[0]
                 bufpos += 8
                 if size < 0:  # a corrupt esize (< 8): stop, or this loops forever
                     break
@@ -286,8 +296,15 @@ def nii2jnii(filename, format="jnii", *varargin, **kwargs):
                 count = 0
                 voxoffset = _hdrint(nii0["hdr"]["vox_offset"])
                 while fid.tell() < voxoffset:
-                    size = struct.unpack(("<" if dataendian == "little" else ">") + "I", fid.read(4))[0] - 8
-                    type = struct.unpack(("<" if dataendian == "little" else ">") + "I", fid.read(4))[0]
+                    size = (
+                        struct.unpack(("<" if dataendian == "little" else ">") + "I", fid.read(4))[
+                            0
+                        ]
+                        - 8
+                    )
+                    type = struct.unpack(
+                        ("<" if dataendian == "little" else ">") + "I", fid.read(4)
+                    )[0]
                     if size < 0:  # a corrupt esize (< 8): stop, or this loops forever
                         break
                     # <=, matching the in-memory branch above: an extension
@@ -880,6 +897,84 @@ def niicodemap(name, value):
     return rev_lut[value]
 
 
+def _hdrfloat(hdr, name, default=0.0):
+    if name not in hdr:
+        return default
+    return float(np.ravel(hdr[name])[0])
+
+
+def niiaffine(hdr):
+    """
+    The 3x4 voxel-to-world affine of a raw NIfTI header, by the NIfTI rules:
+
+    1. sform_code > 0: the srow_x/y/z rows
+    2. qform_code > 0: the quaternion (quatern_b/c/d), pixdim and qoffset,
+       with qfac = pixdim[0] (0 is taken as 1)
+    3. neither: diag(pixdim[1:4]) with no offset (NIfTI "method 1")
+
+    Parameters:
+    hdr (dict): a raw header, nii['hdr'] from nii2jnii(file, 'nii')
+
+    Returns:
+    numpy.ndarray: a 3x4 float64 affine
+    """
+    pixdim = np.ravel(hdr["pixdim"]).astype(np.float64)
+    zooms = pixdim[1:4].copy()
+    if _hdrfloat(hdr, "sform_code") > 0:
+        return np.vstack(
+            [np.ravel(hdr[k]).astype(np.float64)[:4] for k in ("srow_x", "srow_y", "srow_z")]
+        )
+    if _hdrfloat(hdr, "qform_code") > 0:
+        b, c, d = (_hdrfloat(hdr, k) for k in ("quatern_b", "quatern_c", "quatern_d"))
+        a2 = 1.0 - (b * b + c * c + d * d)
+        if a2 < 1e-7:  # b,c,d are (nearly) a unit vector: a 180-degree rotation
+            norm = np.sqrt(b * b + c * c + d * d)
+            a, b, c, d = 0.0, b / norm, c / norm, d / norm
+        else:
+            a = np.sqrt(a2)
+        rot = np.array(
+            [
+                [a * a + b * b - c * c - d * d, 2 * (b * c - a * d), 2 * (b * d + a * c)],
+                [2 * (b * c + a * d), a * a + c * c - b * b - d * d, 2 * (c * d - a * b)],
+                [2 * (b * d - a * c), 2 * (c * d + a * b), a * a + d * d - c * c - b * b],
+            ]
+        )
+        qfac = -1.0 if pixdim[0] < 0 else 1.0
+        zooms[2] *= qfac
+        offset = [_hdrfloat(hdr, k) for k in ("qoffset_x", "qoffset_y", "qoffset_z")]
+        return np.hstack([rot * zooms, np.array(offset).reshape(3, 1)])
+    return np.hstack([np.diag(zooms), np.zeros((3, 1))])
+
+
+def _niiapplyscale(nii):
+    """
+    In place: img*scl_slope + scl_inter on a raw nii dict, as the NIfTI
+    standard asks of a reader; the header is updated to match (float type,
+    slope 1, intercept 0). Nothing is done when the slope is 0 or not finite
+    (the standard: no scaling), for an identity scaling, or for multi-value
+    (RGB/complex) voxels.
+    """
+    slope = _hdrfloat(nii["hdr"], "scl_slope")
+    inter = _hdrfloat(nii["hdr"], "scl_inter")
+    if not np.isfinite(inter):
+        inter = 0.0
+    img = nii["img"]
+    if slope == 0 or not np.isfinite(slope) or (slope == 1 and inter == 0):
+        return
+    if np.iscomplexobj(img) or nii.get("datalen", 1) != 1:
+        return
+    single = img.dtype == np.float32 or (img.dtype.kind in "iub" and img.dtype.itemsize <= 2)
+    dtype = np.float32 if single else np.float64
+    nii["img"] = img.astype(dtype) * dtype(slope) + dtype(inter)
+    hdr = nii["hdr"]
+    hdr["datatype"] = np.array([16 if single else 64], dtype=hdr["datatype"].dtype)
+    hdr["bitpix"] = np.array([32 if single else 64], dtype=hdr["bitpix"].dtype)
+    hdr["scl_slope"] = np.array([1], dtype=hdr["scl_slope"].dtype)
+    hdr["scl_inter"] = np.array([0], dtype=hdr["scl_inter"].dtype)
+    nii["datatype"] = "float32" if single else "float64"
+    nii["voxelbyte"] = 4 if single else 8
+
+
 def niiheader2jnii(nii0):
     nii = defaultdict()
     nii["NIFTIHeader"] = defaultdict()
@@ -935,13 +1030,7 @@ def niiheader2jnii(nii0):
     nii["NIFTIHeader"]["QuaternOffset"]["x"] = nii0["hdr"]["qoffset_x"]
     nii["NIFTIHeader"]["QuaternOffset"]["y"] = nii0["hdr"]["qoffset_y"]
     nii["NIFTIHeader"]["QuaternOffset"]["z"] = nii0["hdr"]["qoffset_z"]
-    nii["NIFTIHeader"]["Affine"] = np.vstack(
-        [
-            nii0["hdr"]["srow_x"],
-            nii0["hdr"]["srow_y"],
-            nii0["hdr"]["srow_z"],
-        ]
-    )
+    nii["NIFTIHeader"]["Affine"] = niiaffine(nii0["hdr"])
     nii["NIFTIHeader"]["Name"] = "".join(map(chr, nii0["hdr"]["intent_name"])).rstrip("\x00")
     nii["NIFTIHeader"]["NIIFormat"] = "".join(map(chr, nii0["hdr"]["magic"])).rstrip("\x00")
     if "extension" in nii0["hdr"]:
@@ -1021,11 +1110,7 @@ def jnii2nii(jnii, niifile=None):
 
     niiformat = "nifti1"
 
-    if (
-        "NIIFormat" in hdr
-        and str(hdr["NIIFormat"])[:3] in ["ni2", "n+2"]
-        or np.max(dims) >= 2**31
-    ):
+    if "NIIFormat" in hdr and str(hdr["NIIFormat"])[:3] in ["ni2", "n+2"] or np.max(dims) >= 2**31:
         niiformat = "nifti2"
 
     nii = nifticreate(img, niiformat)
@@ -1073,7 +1158,9 @@ def jnii2nii(jnii, niifile=None):
     # pixdim[0] is qfac (+1 or -1, set from NIIQfac_ below), pixdim[1..dim[0]] the voxel sizes
     nii["hdr"]["pixdim"][0] = 1
     ndim = int(nii["hdr"]["dim"][0])
-    nii["hdr"]["pixdim"][1 : 1 + ndim] = bytematch(hdr, "VoxelSize", nii["hdr"]["pixdim"][1 : 1 + ndim])
+    nii["hdr"]["pixdim"][1 : 1 + ndim] = bytematch(
+        hdr, "VoxelSize", nii["hdr"]["pixdim"][1 : 1 + ndim]
+    )
     nii["hdr"]["scl_slope"] = bytematch(hdr, "ScaleSlope", nii["hdr"]["scl_slope"])
     nii["hdr"]["scl_inter"] = bytematch(hdr, "ScaleOffset", nii["hdr"]["scl_inter"])
     nii["hdr"]["slice_end"] = bytematch(hdr, "LastSliceID", nii["hdr"]["slice_end"])
@@ -1153,7 +1240,11 @@ def _niiextbytes(extension):
         data = ext.get("_ByteStream_", ext.get("x0x5F_ByteStream_", b""))
         if isinstance(data, str):
             data = data.encode()
-        data = bytes(data) if isinstance(data, (bytes, bytearray)) else np.asarray(data, dtype=np.uint8).tobytes()
+        data = (
+            bytes(data)
+            if isinstance(data, (bytes, bytearray))
+            else np.asarray(data, dtype=np.uint8).tobytes()
+        )
         esize = (8 + len(data) + 15) // 16 * 16
         buf += (
             struct.pack("=ii", esize, int(ext.get("Type", 0)))
@@ -1405,9 +1496,11 @@ def jnifticreate(*args, **kwargs):
             {k: v for k, v in _jniiheaderdefault().items() if k not in jnii["NIFTIHeader"]}
         )
         jnii["NIFTIHeader"]["Dim"] = img.shape
-        jnii["NIFTIHeader"]["DataType"] = {"float32": "single", "float64": "double", "bool": "uint8"}.get(
-            img.dtype.name, img.dtype.name
-        )
+        jnii["NIFTIHeader"]["DataType"] = {
+            "float32": "single",
+            "float64": "double",
+            "bool": "uint8",
+        }.get(img.dtype.name, img.dtype.name)
         info = (
             np.iinfo(img.dtype) if issubclass(img.dtype.type, np.integer) else np.finfo(img.dtype)
         )

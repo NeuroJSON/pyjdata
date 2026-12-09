@@ -738,6 +738,44 @@ class TestJnifti(TmpCase):
             f.write(bad)
         np.testing.assert_array_equal(jn.nii2jnii(self.path("z.nii"))["NIFTIData"], img)
 
+    def test_nii_affine_and_scaling(self):
+        def write(img, **fields):
+            hdr = jn.nifticreate(img)["hdr"]
+            for k, v in fields.items():
+                hdr[k] = np.array(np.ravel(v), dtype=hdr[k].dtype)
+            fn = self.path("q.nii")
+            jn.savenifti(img, fn, hdr)
+            return fn
+
+        img = np.arange(2 * 3 * 4, dtype=np.int16).reshape(2, 3, 4, order="F") - 5
+        s = np.sqrt(0.5)  # 90 degrees about z, qfac -1
+        q = dict(sform_code=0, qform_code=1, quatern_b=0, quatern_c=0, quatern_d=s)
+        q.update(qoffset_x=10, qoffset_y=20, qoffset_z=30, pixdim=[-1, 2, 3, 4, 0, 0, 0, 0])
+        fn = write(img, **q)
+        want = [[0, -3, 0, 10], [2, 0, 0, 20], [0, 0, -4, 30]]
+        np.testing.assert_allclose(jn.nii2jnii(fn)["NIFTIHeader"]["Affine"], want, atol=1e-6)
+        # no sform/qform: diag(pixdim), no offset
+        fn = write(img, sform_code=0, qform_code=0, pixdim=[1, 2, 3, 4, 0, 0, 0, 0])
+        np.testing.assert_allclose(
+            jn.nii2jnii(fn)["NIFTIHeader"]["Affine"], [[2, 0, 0, 0], [0, 3, 0, 0], [0, 0, 4, 0]]
+        )
+        # a signed short is read as int16 (was uint16)
+        self.assertEqual(np.asarray(jn.nii2jnii(fn)["NIFTIData"]).dtype, np.int16)
+
+        # scl_slope/scl_inter: applied only when asked; the header follows
+        fn = write(img, scl_slope=0.5, scl_inter=-1)
+        raw = jn.nii2jnii(fn)
+        np.testing.assert_array_equal(raw["NIFTIData"], img)
+        sc = jn.loadnifti(fn, applyscale=True)
+        np.testing.assert_allclose(sc["NIFTIData"], img * 0.5 - 1)
+        self.assertEqual(np.asarray(sc["NIFTIData"]).dtype, np.float32)
+        self.assertEqual(sc["NIFTIHeader"]["DataType"], "single")
+        self.assertEqual(float(np.ravel(sc["NIFTIHeader"]["ScaleSlope"])[0]), 1)
+        self.assertEqual(float(np.ravel(sc["NIFTIHeader"]["ScaleOffset"])[0]), 0)
+        # slope 0 means no scaling
+        fn = write(img, scl_slope=0, scl_inter=7)
+        np.testing.assert_array_equal(jn.loadnifti(fn, applyscale=True)["NIFTIData"], img)
+
     def _nii(self, img):
         fn = self.path("src.nii")
         jn.savenifti(img, fn)
