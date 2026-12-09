@@ -662,9 +662,13 @@ class TestJnifti(TmpCase):
             jn.savejnifti(j, self.path("o.txt"))
         with self.assertRaises(ValueError):
             jn.jnii2nii(None)
-        j["NIFTIHeader"]["NIIFormat"] = "ni2"
-        j["NIFTIHeader"].pop("NIIHeaderSize", None)
+        j["NIFTIHeader"]["NIIFormat"] = "ni2"  # its NIIHeaderSize (348) is not copied
         self.assertEqual(int(jn.jnii2nii(j)["hdr"]["sizeof_hdr"]), 540)
+        # nifticreate set no bitpix
+        self.assertEqual(int(np.ravel(jn.nifticreate(img)["hdr"]["bitpix"])[0]), 8)
+        self.assertEqual(
+            int(np.ravel(jn.nifticreate(np.ones(2, np.float32))["hdr"]["bitpix"])[0]), 32
+        )
         # regression: jnifticreate(img) raised KeyError, there was no NIFTIHeader
         c = jn.jnifticreate(img, "Description", "test")
         self.assertEqual(c["NIFTIHeader"]["Dim"], (2, 3))

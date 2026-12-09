@@ -1115,8 +1115,8 @@ def jnii2nii(jnii, niifile=None):
 
     nii = nifticreate(img, niiformat)
 
-    if "NIIHeaderSize" in hdr:
-        nii["hdr"]["sizeof_hdr"] = bytematch(hdr, "NIIHeaderSize", nii["hdr"]["sizeof_hdr"])
+    # sizeof_hdr (NIIHeaderSize) is that of the format chosen above, not copied:
+    # a stale 348 on a NIfTI-2 header (or 540 on NIfTI-1) makes a corrupt file
     if "data_type" in nii["hdr"]:
         nii["hdr"]["data_type"] = bytematch(hdr, "A75DataTypeName", nii["hdr"]["data_type"])
         nii["hdr"]["db_name"] = bytematch(hdr, "A75DBName", nii["hdr"]["db_name"])
@@ -1372,6 +1372,7 @@ def nifticreate(img, format="nifti1", niihdr0=None, **kwargs):
     if np_dtype_str not in datatype_map:
         raise ValueError(f"Unsupported image data type: {np_dtype_str}")
     header["datatype"] = np.array(datatype_map[np_dtype_str], dtype=header["datatype"].dtype)
+    header["bitpix"] = np.array(img.dtype.itemsize * 8, dtype=header["bitpix"].dtype)
 
     # Fill dim and pixdim
     ndim = img.ndim
