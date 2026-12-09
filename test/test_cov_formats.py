@@ -683,6 +683,61 @@ class TestJnifti(TmpCase):
         with self.assertRaises(ValueError):
             jn.savenifti(img, self.path("x.nii"), {"bad": np.zeros(3, np.uint8)})
 
+    def test_jnii2nii_header_follows_data(self):
+        # regressions: a result written with its input's header (siamize, 2026-12)
+        def raw(fn):
+            with open(fn, "rb") as f:
+                b = f.read()
+            return b, np.frombuffer(b[76:108], "<f4"), np.frombuffer(b[108:112], "<f4")[0]
+
+        img = np.arange(4 * 5 * 6, dtype=np.uint8).reshape(4, 5, 6, order="F")
+        aff = [[0.9, 0, 0, -10], [0, 1.1, 0, 20], [0, 0, 1.3, -5]]
+        src = jn.jnifticreate(img, "VoxelSize", [0.9, 1.1, 1.3], "Affine", aff)
+        ext = [{"Size": 5, "Type": 4, "x0x5F_ByteStream_": b"hello"}]
+        src["NIFTIExtension"] = ext
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            jn.jnii2nii(src, self.path("e.nii"))
+        b, pixdim, voxoffset = raw(self.path("e.nii"))
+        # all the voxel sizes (the last was dropped), qfac +1 (was len(VoxelSize))
+        np.testing.assert_allclose(pixdim[:4], [1, 0.9, 1.1, 1.3], rtol=1e-6)
+        # the extension is written, and vox_offset points past it
+        self.assertEqual(b[348], 1)
+        self.assertEqual(voxoffset, 352 + 16)
+        self.assertEqual(b[344:348], b"n+1\x00")  # NIIFormat "jnifti" is not the magic
+        back = jn.nii2jnii(self.path("e.nii"))
+        np.testing.assert_array_equal(back["NIFTIData"], img)
+        self.assertEqual(bytes(back["NIFTIExtension"][0]["x0x5F_ByteStream_"])[:5], b"hello")
+        np.testing.assert_allclose(back["NIFTIHeader"]["Affine"], aff, rtol=1e-6)
+
+        # a header read from a file with an extension, now on data without one
+        back.pop("NIFTIExtension")
+        tpm = np.random.rand(4, 5, 6, 3).astype(np.float32)  # and of another size and type
+        back["NIFTIData"] = tpm
+        jn.jnii2nii(back, self.path("t.nii.gz"))
+        t = jn.nii2jnii(self.path("t.nii.gz"))
+        np.testing.assert_array_equal(t["NIFTIData"], tpm)
+        self.assertEqual(t["NIFTIHeader"]["DataType"], "single")
+        self.assertEqual(int(np.ravel(t["NIFTIHeader"]["NIIByteOffset"])[0]), 352)
+        self.assertNotIn("NIFTIExtension", t)
+        np.testing.assert_allclose(t["NIFTIHeader"]["VoxelSize"][:3], [0.9, 1.1, 1.3], rtol=1e-6)
+
+        # a float volume from jnifticreate (its DataType was "float32", not a NIfTI name)
+        c = jn.jnifticreate(tpm)
+        self.assertEqual(c["NIFTIHeader"]["DataType"], "single")
+        jn.jnii2nii(c, self.path("c.nii"))
+        np.testing.assert_array_equal(jn.nii2jnii(self.path("c.nii"))["NIFTIData"], tpm)
+        self.assertEqual(
+            int(np.ravel(jn.nii2jnii(self.path("c.nii"))["NIFTIHeader"]["SForm"])[0]), 1
+        )
+
+        # an extension with a corrupt (zero) esize ends the scan instead of looping forever
+        bad = bytearray(b)
+        bad[352:356] = (0).to_bytes(4, "little")
+        with open(self.path("z.nii"), "wb") as f:
+            f.write(bad)
+        np.testing.assert_array_equal(jn.nii2jnii(self.path("z.nii"))["NIFTIData"], img)
+
     def _nii(self, img):
         fn = self.path("src.nii")
         jn.savenifti(img, fn)

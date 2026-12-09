@@ -267,6 +267,8 @@ def nii2jnii(filename, format="jnii", *varargin, **kwargs):
                 size = struct.unpack(("<" if dataendian == "little" else ">") + "I", gzdata[bufpos : bufpos + 4])[0] - 8
                 type = struct.unpack(("<" if dataendian == "little" else ">") + "I", gzdata[bufpos + 4 : bufpos + 8])[0]
                 bufpos += 8
+                if size < 0:  # a corrupt esize (< 8): stop, or this loops forever
+                    break
                 if bufpos + size <= voxoffset:
                     nii["NIFTIExtension"].append(
                         {
@@ -286,6 +288,8 @@ def nii2jnii(filename, format="jnii", *varargin, **kwargs):
                 while fid.tell() < voxoffset:
                     size = struct.unpack(("<" if dataendian == "little" else ">") + "I", fid.read(4))[0] - 8
                     type = struct.unpack(("<" if dataendian == "little" else ">") + "I", fid.read(4))[0]
+                    if size < 0:  # a corrupt esize (< 8): stop, or this loops forever
+                        break
                     # <=, matching the in-memory branch above: an extension
                     # that ends exactly at vox_offset is valid and was silently
                     # dropped here
@@ -297,6 +301,8 @@ def nii2jnii(filename, format="jnii", *varargin, **kwargs):
                                 "x0x5F_ByteStream_": fid.read(size),
                             }
                         )
+                    else:  # skip it (past vox_offset), or this loops forever
+                        fid.seek(size, 1)
                     count += 1
 
     return nii
@@ -998,16 +1004,31 @@ def jnii2nii(jnii, niifile=None):
             "input must be a valid JNIfTI structure (needs both NIFTIHeader and NIFTIData subfields)"
         )
 
+    img = np.asarray(jnii["NIFTIData"])
+
+    # fields the header lacks (e.g. one built by hand) take jnifticreate's defaults
+    for key, val in jnifticreate(img)["NIFTIHeader"].items():
+        if key not in hdr:
+            hdr[key] = val
+
+    # the file must describe the data that is written: a header from another
+    # volume (e.g. its input's, now holding a result of a different size) keeps
+    # its other fields, but Dim, DataType and BitDepth follow the data
+    dims = np.ravel(np.asarray(hdr["Dim"])).astype(np.int64)
+    if int(np.prod(dims)) != img.size:
+        dims = np.array(img.shape if img.ndim else (1,), dtype=np.int64)
+    hdr["Dim"] = dims
+
     niiformat = "nifti1"
 
     if (
         "NIIFormat" in hdr
-        and hdr["NIIFormat"][:3] in ["ni2", "n+2"]
-        or np.max(hdr["Dim"]) >= 2**32
+        and str(hdr["NIIFormat"])[:3] in ["ni2", "n+2"]
+        or np.max(dims) >= 2**31
     ):
         niiformat = "nifti2"
 
-    nii = nifticreate(jnii["NIFTIData"], niiformat)
+    nii = nifticreate(img, niiformat)
 
     if "NIIHeaderSize" in hdr:
         nii["hdr"]["sizeof_hdr"] = bytematch(hdr, "NIIHeaderSize", nii["hdr"]["sizeof_hdr"])
@@ -1040,19 +1061,19 @@ def jnii2nii(jnii, niifile=None):
     if isinstance(hdr["Intent"], str):
         hdr["Intent"] = niicodemap("intent", hdr["Intent"])
     nii["hdr"]["intent_code"] = bytematch(hdr, "Intent", nii["hdr"]["intent_code"])
-    if isinstance(hdr["DataType"], str):
-        hdr["DataType"] = niicodemap("datatype", hdr["DataType"])
-
-    nii["hdr"]["datatype"] = bytematch(hdr, "DataType", nii["hdr"]["datatype"])
-    nii["hdr"]["bitpix"] = bytematch(hdr, "BitDepth", nii["hdr"]["bitpix"])
+    # the header's DataType names the bytes written only if it has the data's
+    # size (e.g. int16 for uint16 data); otherwise (a uint8 header on float32
+    # data) datatype and bitpix stay nifticreate's, those of the data
+    if int(np.ravel(hdr.get("BitDepth", 0))[0]) == img.dtype.itemsize * 8:
+        if isinstance(hdr["DataType"], str):
+            hdr["DataType"] = niicodemap("datatype", hdr["DataType"])
+        nii["hdr"]["datatype"] = bytematch(hdr, "DataType", nii["hdr"]["datatype"])
+        nii["hdr"]["bitpix"] = bytematch(hdr, "BitDepth", nii["hdr"]["bitpix"])
     nii["hdr"]["slice_start"] = bytematch(hdr, "FirstSliceID", nii["hdr"]["slice_start"])
-    nii["hdr"]["pixdim"][0] = len(hdr["VoxelSize"])
-    nii["hdr"]["pixdim"][1 : 1 + nii["hdr"]["dim"][0] - 1] = bytematch(
-        hdr,
-        "VoxelSize",
-        nii["hdr"]["pixdim"][1 : 1 + nii["hdr"]["dim"][0] - 1],
-    )
-    nii["hdr"]["vox_offset"] = bytematch(hdr, "NIIByteOffset", nii["hdr"]["vox_offset"])
+    # pixdim[0] is qfac (+1 or -1, set from NIIQfac_ below), pixdim[1..dim[0]] the voxel sizes
+    nii["hdr"]["pixdim"][0] = 1
+    ndim = int(nii["hdr"]["dim"][0])
+    nii["hdr"]["pixdim"][1 : 1 + ndim] = bytematch(hdr, "VoxelSize", nii["hdr"]["pixdim"][1 : 1 + ndim])
     nii["hdr"]["scl_slope"] = bytematch(hdr, "ScaleSlope", nii["hdr"]["scl_slope"])
     nii["hdr"]["scl_inter"] = bytematch(hdr, "ScaleOffset", nii["hdr"]["scl_inter"])
     nii["hdr"]["slice_end"] = bytematch(hdr, "LastSliceID", nii["hdr"]["slice_end"])
@@ -1060,6 +1081,7 @@ def jnii2nii(jnii, niifile=None):
     if isinstance(hdr["SliceType"], str):
         hdr["SliceType"] = niicodemap("slicetype", hdr["SliceType"])
     nii["hdr"]["slice_code"] = bytematch(hdr, "SliceType", nii["hdr"]["slice_code"])
+    hdr["Unit"] = dict(hdr["Unit"])  # mapped below: not the caller's
     if isinstance(hdr["Unit"]["L"], str):
         hdr["Unit"]["L"] = niicodemap("unit", hdr["Unit"]["L"])
     if isinstance(hdr["Unit"]["T"], str):
@@ -1082,6 +1104,9 @@ def jnii2nii(jnii, niifile=None):
     nii["hdr"]["descrip"] = bytematch(hdr, "Description", nii["hdr"]["descrip"])
     nii["hdr"]["aux_file"] = bytematch(hdr, "AuxFile", nii["hdr"]["aux_file"])
 
+    for key, field in (("QForm", "qform_code"), ("SForm", "sform_code")):
+        if isinstance(hdr.get(key), str):  # a name, e.g. "scanner_anat" (as jnii2nii.m)
+            hdr[key] = niicodemap(field, hdr[key])
     nii["hdr"]["qform_code"] = bytematch(hdr, "QForm", nii["hdr"]["qform_code"])
     nii["hdr"]["sform_code"] = bytematch(hdr, "SForm", nii["hdr"]["sform_code"])
     nii["hdr"]["quatern_b"] = bytematch(hdr["Quatern"], "b", nii["hdr"]["quatern_b"])
@@ -1097,25 +1122,60 @@ def jnii2nii(jnii, niifile=None):
     nii["hdr"]["srow_z"] = affine[2].astype(nii["hdr"]["srow_z"].dtype)
 
     nii["hdr"]["intent_name"] = bytematch(hdr, "Name", nii["hdr"]["intent_name"])
-    nii["hdr"]["magic"] = bytematch(hdr, "NIIFormat", nii["hdr"]["magic"])
+    # the magic is not NIIFormat (it may be "jnifti", "ni1" or empty, as jnii2nii.m
+    # ignores it): _setextension below makes nifticreate's the single-file "n+1" / "n+2"
 
-    if "NIIExtender" in hdr:
-        nii["hdr"]["extension"] = bytematch(hdr, "NIIExtender", nii["hdr"]["extension"])
-    if "NIIQfac_" in hdr:
-        nii["hdr"]["pixdim"][0] = bytematch(hdr, "NIIQfac_", nii["hdr"]["pixdim"][0])
+    if "NIIQfac_" in hdr and float(np.ravel(hdr["NIIQfac_"])[0]) in (-1.0, 1.0):
+        nii["hdr"]["pixdim"][0] = float(np.ravel(hdr["NIIQfac_"])[0])
     if "NIIUnused_" in hdr:
         nii["hdr"]["reserved"] = bytematch(hdr, "NIIUnused_", nii["hdr"]["reserved"])
 
+    # the extension flag and vox_offset follow the extensions written (savenifti):
+    # NIIExtender and NIIByteOffset describe the file the header was read from
+    ext = None
     if "NIFTIExtension" in jnii and isinstance(jnii["NIFTIExtension"], list):
-        nii["extension"] = jnii["NIFTIExtension"]
-        if nii["hdr"]["extension"][0] != len(jnii["NIFTIExtension"]):
-            nii["hdr"]["extension"][0] = len(jnii["NIFTIExtension"])
+        ext = nii["extension"] = jnii["NIFTIExtension"]
+        flag = np.ravel(np.asarray(hdr.get("NIIExtender", [0])))
+        if len(ext) and (flag.size == 0 or int(flag[0]) == 0):
             warnings.warn("header extension count does not match the extension data, force update")
+    _setextension(nii["hdr"], ext)
 
     if niifile is not None:
-        savenifti(nii["img"], niifile, nii["hdr"])
+        savenifti(nii["img"], niifile, nii["hdr"], extension=ext)
 
     return nii
+
+
+def _niiextbytes(extension):
+    """the NIfTI extension blocks (esize, ecode, data padded to 16 bytes) of a NIFTIExtension list"""
+    buf = b""
+    for ext in extension or []:
+        data = ext.get("_ByteStream_", ext.get("x0x5F_ByteStream_", b""))
+        if isinstance(data, str):
+            data = data.encode()
+        data = bytes(data) if isinstance(data, (bytes, bytearray)) else np.asarray(data, dtype=np.uint8).tobytes()
+        esize = (8 + len(data) + 15) // 16 * 16
+        buf += (
+            struct.pack("=ii", esize, int(ext.get("Type", 0)))
+            + data
+            + b"\0" * (esize - 8 - len(data))
+        )
+    return buf
+
+
+def _setextension(hdr, extension):
+    """set a raw header's extension flag, vox_offset and magic for a single .nii file whose
+    extensions follow the header"""
+    hdrsize = 540 if int(np.ravel(hdr["sizeof_hdr"])[0]) == 540 else 348
+    extlen = len(_niiextbytes(extension))
+    hdr["extension"] = np.zeros_like(hdr["extension"])
+    hdr["extension"][0] = 1 if extlen else 0
+    hdr["vox_offset"] = np.full_like(hdr["vox_offset"], hdrsize + 4 + extlen)
+    if "magic" in hdr:  # the header and the data are in one file: "n+1" / "n+2", not "ni1" / "ni2"
+        magic = bytearray(np.asarray(hdr["magic"]).tobytes())
+        if magic[:2] == b"ni":
+            magic[1:2] = b"+"
+            hdr["magic"] = np.frombuffer(bytes(magic), dtype=np.asarray(hdr["magic"]).dtype).copy()
 
 
 def bytematch(jobj, key, orig):
@@ -1253,6 +1313,40 @@ def nifticreate(img, format="nifti1", niihdr0=None, **kwargs):
     return nii
 
 
+def _jniiheaderdefault():
+    """jnifticreate.m's default NIFTIHeader"""
+    return {
+        "DimInfo": {"Freq": 0, "Phase": 0, "Slice": 0},
+        "Dim": [],
+        "Param1": 0,
+        "Param2": 0,
+        "Param3": 0,
+        "Intent": "",
+        "DataType": "uint8",
+        "BitDepth": 8,
+        "FirstSliceID": 1,
+        "VoxelSize": [1, 1, 1, 1],
+        "Orientation": {"x": "r", "y": "a", "z": "s"},
+        "ScaleSlope": 0,
+        "ScaleOffset": 0,
+        "LastSliceID": 1,
+        "SliceType": "",
+        "Unit": {"L": "mm", "T": "s"},
+        "MaxIntensity": 255,
+        "MinIntensity": 0,
+        "SliceTime": 1,
+        "TimeOffset": 0,
+        "Description": "",
+        "QForm": "",
+        "SForm": "scanner_anat",
+        "Quatern": {"b": 0, "c": 0, "d": 0},
+        "QuaternOffset": {"x": 0, "y": 0, "z": 0},
+        "Affine": [[1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 1, 0]],
+        "Name": "default",
+        "NIIFormat": "jnifti",
+    }
+
+
 def jnifticreate(*args, **kwargs):
     """
     Create a default JNIfTI structure with default header and image volume
@@ -1307,8 +1401,13 @@ def jnifticreate(*args, **kwargs):
     if img is not None:
         if not isinstance(img, (np.ndarray, np.generic)):
             raise ValueError("img input must be a numerical or logical array")
+        jnii["NIFTIHeader"].update(
+            {k: v for k, v in _jniiheaderdefault().items() if k not in jnii["NIFTIHeader"]}
+        )
         jnii["NIFTIHeader"]["Dim"] = img.shape
-        jnii["NIFTIHeader"]["DataType"] = img.dtype.name
+        jnii["NIFTIHeader"]["DataType"] = {"float32": "single", "float64": "double", "bool": "uint8"}.get(
+            img.dtype.name, img.dtype.name
+        )
         info = (
             np.iinfo(img.dtype) if issubclass(img.dtype.type, np.integer) else np.finfo(img.dtype)
         )
@@ -1383,6 +1482,7 @@ def savenifti(img, filename, *args, **kwargs):
     Returns:
     bytestream (bytes, optional): The output file byte stream if no filename is given.
     """
+    extension = kwargs.pop("extension", None)
     if args:
         if isinstance(args[0], (defaultdict, dict)):
             header = args[0]
@@ -1391,10 +1491,18 @@ def savenifti(img, filename, *args, **kwargs):
     else:
         header = nifticreate(img, headeronly=True, **kwargs)
 
+    # the data follows the header and the extensions written here: set the
+    # extension flag and vox_offset to match (a loaded header's describe its file)
+    if "extension" in header and "vox_offset" in header and "sizeof_hdr" in header:
+        header = dict(header)
+        _setextension(header, extension)
+
     buf = b"".join(header[name].tobytes() for name in header)
 
     if len(buf) not in (352, 544):
         raise ValueError(f"Incorrect nifti-1/2 header {len(buf)}")
+
+    buf += _niiextbytes(extension)
 
     # column-major, to match the format (see the note in nii2jnii)
     buf += np.asarray(img).tobytes(order="F")
