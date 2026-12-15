@@ -55,6 +55,12 @@ jobs:
   deploy:
     runs-on: ubuntu-22.04
     needs: test
+    # PyPI Trusted Publishing (OIDC, no API token): the project's publisher names this
+    # repository, this workflow (run_test.yml) and this environment (pypi)
+    environment: pypi
+    permissions:
+      id-token: write
+      contents: read
     steps:
       - name: Checkout repo
         uses: actions/checkout@v3
@@ -74,7 +80,6 @@ jobs:
         uses: pypa/gh-action-pypi-publish@release/v1
         if: ${{ github.actor == 'fangq' && steps.perform_pypi_upload_check.outputs.perform_pypi_upload == 1  && github.event_name != 'pull_request'}}
         with:
-          password: ${{ secrets.PYPI_API_TOKEN }}
           verify_metadata: false
           verbose: true
           skip_existing: true
